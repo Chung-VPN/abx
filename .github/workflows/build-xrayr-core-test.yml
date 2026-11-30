@@ -67,7 +67,18 @@ jobs:
           change('service/controller/control.go', 'stats.GetOrRegisterCounter(c.stm, ', 'c.stm.GetOrRegisterCounter(', 2)
           change('service/controller/userbuilder.go', '").AtWarning()', '")', 2)
           PY
-          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go app/mydispatcher/default.go app/mydispatcher/fakednssniffer.go service/controller/control.go service/controller/userbuilder.go
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+          change('service/controller/inboundbuilder.go', 'DestOverride: &conf.StringList{"http", "tls", "quic", "fakedns"},', 'DestOverride: conf.StringList{"http", "tls", "fakedns"},')
+          change('service/controller/inboundbuilder.go', '\t\tproxySetting.IVCheck = true\n\t\tif config.DisableIVCheck {\n\t\t\tproxySetting.IVCheck = false\n\t\t}', '\t\t// Core removed legacy SS IV replay checking. Do not silently weaken existing settings.\n\t\tif !C.Contains(shadowaead_2022.List, cipher) && !config.DisableIVCheck {\n\t\t\treturn nil, fmt.Errorf("legacy Shadowsocks IVCheck unsupported by core 26.11.9; use Shadowsocks 2022 or VLESS")\n\t\t}')
+          change('service/controller/userbuilder.go', 'return shadowsocks.CipherType_NONE', 'return shadowsocks.CipherType_UNKNOWN')
+          PY
+          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go app/mydispatcher/default.go app/mydispatcher/fakednssniffer.go service/controller/control.go service/controller/userbuilder.go service/controller/inboundbuilder.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
       - name: Compile Linux amd64 and verify
@@ -83,7 +94,7 @@ jobs:
           go version -m XrayR-linux-amd64 | tee build-info.txt
           grep -Fq 'github.com/xtls/xray-core' build-info.txt
           sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=disable-quic-sniffer-and-api-compat-v3' > manifest.txt
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=disable-quic-sniffer-and-api-compat-v4' > manifest.txt
       - uses: actions/upload-artifact@v4
         with:
           name: XrayR-core-test-linux-amd64
