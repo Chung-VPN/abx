@@ -44,7 +44,17 @@ jobs:
               lines = [x for x in lines if pattern not in x]
           p.write_text(''.join(lines))
           PY
-          gofmt -w app/mydispatcher/sniffer.go
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('cmd/distro/all/all.go')
+          lines = p.read_text().splitlines(keepends=True)
+          for name in ('srtp', 'tls', 'utp', 'wechat', 'wireguard'):
+              pattern = '"github.com/xtls/xray-core/transport/internet/headers/' + name + '"'
+              assert sum(pattern in x for x in lines) == 1, pattern
+              lines = [x for x in lines if pattern not in x]
+          p.write_text(''.join(lines))
+          PY
+          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
       - name: Compile Linux amd64 and verify
