@@ -54,7 +54,20 @@ jobs:
               lines = [x for x in lines if pattern not in x]
           p.write_text(''.join(lines))
           PY
-          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new, count):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == count, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+          change('app/mydispatcher/default.go', 'stats.GetOrRegisterCounter(d.stats, name)', 'd.stats.GetOrRegisterCounter(name)', 2)
+          change('app/mydispatcher/default.go', '\tfor _, d := range request.ExcludeForDomain {\n\t\tif strings.ToLower(domain) == d {\n\t\t\treturn false\n\t\t}\n\t}', '\tif domain == "" {\n\t\treturn false\n\t}\n\tif request.ExcludeForDomain != nil && request.ExcludeForDomain.MatchAny(strings.ToLower(domain)) {\n\t\treturn false\n\t}\n\tif request.ExcludeForIP != nil && destination.Address.Family().IsIP() && request.ExcludeForIP.Match(destination.Address.IP()) {\n\t\treturn false\n\t}', 1)
+          change('app/mydispatcher/fakednssniffer.go', '").AtError()', '")', 1)
+          change('service/controller/control.go', 'stats.GetOrRegisterCounter(c.stm, ', 'c.stm.GetOrRegisterCounter(', 2)
+          change('service/controller/userbuilder.go', '").AtWarning()', '")', 2)
+          PY
+          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go app/mydispatcher/default.go app/mydispatcher/fakednssniffer.go service/controller/control.go service/controller/userbuilder.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
       - name: Compile Linux amd64 and verify
@@ -70,7 +83,7 @@ jobs:
           go version -m XrayR-linux-amd64 | tee build-info.txt
           grep -Fq 'github.com/xtls/xray-core' build-info.txt
           sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=disable-quic-sniffer-v1' > manifest.txt
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=disable-quic-sniffer-and-api-compat-v3' > manifest.txt
       - uses: actions/upload-artifact@v4
         with:
           name: XrayR-core-test-linux-amd64
