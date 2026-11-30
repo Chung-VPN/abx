@@ -1,0 +1,76 @@
+name: Build XrayR 0.9.6 core 26.11.9 test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-xrayr-core-test.yml']
+permissions:
+  contents: write
+concurrency:
+  group: xrayr-core-test
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Fetch pinned upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init xrayr
+          git -C xrayr fetch --depth=1 https://github.com/XrayR-project/XrayR.git bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a
+          git -C xrayr checkout --detach FETCH_HEAD
+          git init core
+          git -C core fetch --depth=1 https://github.com/XTLS/Xray-core.git 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          git -C core checkout --detach FETCH_HEAD
+          test "$(git -C xrayr rev-parse HEAD)" = bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a
+          test "$(git -C core rev-parse HEAD)" = 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+      - name: Apply QUIC sniff workaround and pin core
+        shell: bash
+        working-directory: xrayr
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/mydispatcher/sniffer.go')
+          lines = p.read_text().splitlines(keepends=True)
+          for pattern in ['"github.com/xtls/xray-core/common/protocol/quic"', 'quic.SniffQUIC(']:
+              assert sum(pattern in x for x in lines) == 1, pattern
+              lines = [x for x in lines if pattern not in x]
+          p.write_text(''.join(lines))
+          PY
+          gofmt -w app/mydispatcher/sniffer.go
+          go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
+          go mod tidy
+      - name: Compile Linux amd64 and verify
+        shell: bash
+        working-directory: xrayr
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o ../dist/XrayR-linux-amd64 .
+          cd ../dist
+          ./XrayR-linux-amd64 version | tee version.txt
+          grep -Fq '0.9.6' version.txt
+          go version -m XrayR-linux-amd64 | tee build-info.txt
+          grep -Fq 'github.com/xtls/xray-core' build-info.txt
+          sha256sum XrayR-linux-amd64 > SHA256SUMS
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=disable-quic-sniffer-v1' > manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XrayR-core-test-linux-amd64
+          path: dist/
+      - name: Publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="xrayr-core-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental build. Compilation and version smoke test only; VPN and custom patches require separate validation."
