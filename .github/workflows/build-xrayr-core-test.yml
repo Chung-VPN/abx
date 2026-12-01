@@ -274,9 +274,118 @@ jobs:
           p.write_text(s)
           PY
           gofmt -w service/controller/inboundbuilder.go ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudflare.go ../core/common/protocol/http/vdt_cloudflare_test.go
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 https://ip-ranges.amazonaws.com/ip-ranges.json -o /tmp/vdt-aws-ip-ranges.json
+          python3 - <<'PY'
+          import json, ipaddress
+          from pathlib import Path
+          doc = json.loads(Path('/tmp/vdt-aws-ip-ranges.json').read_text())
+          ranges = sorted({str(ipaddress.ip_network(row[key], strict=True))
+              for field, key in [('prefixes', 'ip_prefix'), ('ipv6_prefixes', 'ipv6_prefix')]
+              for row in doc[field] if row['service'] == 'CLOUDFRONT_ORIGIN_FACING'})
+          assert any(':' not in p for p in ranges) and any(':' in p for p in ranges)
+          base = Path('../core/common/protocol/http')
+          (base / 'vdt_cloudfront_ranges.go').write_text('package http\n\nimport "net/netip"\n\n// AWS CLOUDFRONT_ORIGIN_FACING, generated at build time.\nvar cloudfrontOriginPrefixes = []netip.Prefix{\n' + ''.join('\tnetip.MustParsePrefix(' + json.dumps(p) + '),\n' for p in ranges) + '}\n')
+          print('CloudFront origin-facing prefixes:', len(ranges), 'AWS createDate:', doc.get('createDate'))
+          (base / 'vdt_cloudfront.go').write_text('''package http
+
+          import (
+              "net/http"
+              "net/netip"
+              stdnet "net"
+              "strings"
+              "github.com/xtls/xray-core/common/net"
+          )
+
+          // Only trust AWS origin-facing peers. The last XFF entry is the viewer
+          // address appended by CloudFront for a direct custom origin.
+          // Do not trust earlier viewer-supplied XFF entries.
+          func applyCloudfrontVisitorIP(header http.Header, remoteAddr net.Addr) (net.Addr, bool) {
+              if remoteAddr == nil { return remoteAddr, false }
+              host, _, err := stdnet.SplitHostPort(remoteAddr.String())
+              if err != nil { return remoteAddr, false }
+              peer, err := netip.ParseAddr(host)
+              if err != nil { return remoteAddr, false }
+              peer = peer.Unmap().WithZone("")
+              allowed := false
+              for _, p := range cloudfrontOriginPrefixes {
+                  if p.Contains(peer) { allowed = true; break }
+              }
+              if !allowed { return remoteAddr, false }
+              values := header.Values("X-Forwarded-For")
+              if len(values) == 0 { return remoteAddr, true }
+              // HTTP combines repeated header field lines in arrival order.
+              last := values[len(values)-1]
+              if i := strings.LastIndexByte(last, ','); i >= 0 { last = last[i+1:] }
+              visitor, err := netip.ParseAddr(strings.TrimSpace(last))
+              if err != nil || visitor.Zone() != "" { return remoteAddr, true }
+              visitor = visitor.Unmap()
+              if !visitor.IsGlobalUnicast() || visitor.IsPrivate() { return remoteAddr, true }
+              // Never turn a known CloudFront origin-facing peer into a viewer.
+              for _, p := range cloudfrontOriginPrefixes {
+                  if p.Contains(visitor) { return remoteAddr, true }
+              }
+              return &net.TCPAddr{IP: visitor.AsSlice(), Port: 0}, true
+          }
+          ''')
+          p = base / 'headers.go'
+          s = p.read_text()
+          old = 'return applyCloudflareVisitorIP(header, remoteAddr)'
+          assert s.count(old) == 1
+          s = s.replace(old, '''if addr, matched := applyCloudfrontVisitorIP(header, remoteAddr); matched {
+                          return addr
+                      }
+                      return applyCloudflareVisitorIP(header, remoteAddr)''')
+          p.write_text(s)
+          (base / 'vdt_cloudfront_test.go').write_text('''package http
+
+          import (
+              "net/http"
+              stdnet "net"
+              "testing"
+          )
+
+          func TestVDTCloudfrontVisitorIP(t *testing.T) {
+              var peer4, peer6 string
+              for _, p := range cloudfrontOriginPrefixes {
+                  if p.Addr().Is4() && peer4 == "" { peer4 = p.Addr().String() }
+                  if p.Addr().Is6() && peer6 == "" { peer6 = p.Addr().String() }
+              }
+              if peer4 == "" || peer6 == "" { t.Fatal("missing AWS origin ranges") }
+              for _, tc := range []struct {
+                  name, peer string
+                  xff []string
+                  cf, want string
+                  port int
+              }{
+                  {"viewer", peer4, []string{"8.8.8.8"}, "", "8.8.8.8", 0},
+                  {"spoofed-prefix", peer4, []string{"1.1.1.1, 8.8.8.8"}, "9.9.9.9", "8.8.8.8", 0},
+                  {"multiple-lines", peer4, []string{"1.1.1.1", "8.8.8.8"}, "", "8.8.8.8", 0},
+                  {"ipv6", peer6, []string{"2001:4860::8888"}, "", "2001:4860::8888", 0},
+                  {"mapped-ipv4", peer4, []string{"::ffff:8.8.8.8"}, "", "8.8.8.8", 0},
+                  {"direct-spoof", "9.9.9.9", []string{"8.8.8.8"}, "8.8.8.8", "9.9.9.9", 12345},
+                  {"missing", peer4, nil, "", peer4, 12345},
+                  {"invalid-tail", peer4, []string{"8.8.8.8, invalid"}, "", peer4, 12345},
+                  {"private-tail", peer4, []string{"10.0.0.1"}, "", peer4, 12345},
+                  {"cdn-tail", peer4, []string{"8.8.8.8, " + peer4}, "", peer4, 12345},
+                  {"cloudflare-unchanged", "172.68.211.168", []string{"1.1.1.1"}, "8.8.8.8", "8.8.8.8", 0},
+              } {
+                  t.Run(tc.name, func(t *testing.T) {
+                      h := make(http.Header)
+                      for _, v := range tc.xff { h.Add("X-Forwarded-For", v) }
+                      if tc.cf != "" { h.Set("CF-Connecting-IP", tc.cf) }
+                      addr := &stdnet.TCPAddr{IP: stdnet.ParseIP(tc.peer), Port: 12345}
+                      got := ApplyTrustedXForwardedFor(h, []string{"CF-Connecting-IP"}, addr)
+                      want := (&stdnet.TCPAddr{IP: stdnet.ParseIP(tc.want), Port: tc.port}).String()
+                      if got.String() != want { t.Fatalf("got %v, want %s", got, want) }
+                  })
+              }
+          }
+          ''')
+          PY
+          gofmt -w ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudfront*.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
-          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloudflareVisitorIP$' -count=1
+          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP$' -count=1
       - name: Compile Linux amd64 and verify
         shell: bash
         working-directory: xrayr
@@ -290,7 +399,7 @@ jobs:
           go version -m XrayR-linux-amd64 | tee build-info.txt
           grep -Fq 'github.com/xtls/xray-core' build-info.txt
           sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=api-compat-v5-vless-encryption-xhttp' > manifest.txt
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=api-compat-v7-cloudflare-cloudfront-real-ip-vless-encryption-xhttp' > manifest.txt
       - uses: actions/upload-artifact@v4
         with:
           name: XrayR-core-test-linux-amd64
@@ -303,4 +412,4 @@ jobs:
         run: |
           set -euo pipefail
           tag="xrayr-core-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental build. Compilation and version smoke test only; VPN and custom patches require separate validation."
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental build. Compilation, version smoke test, Cloudflare and CloudFront real-IP unit tests; live VPN requires separate validation."
