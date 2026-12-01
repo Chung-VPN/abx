@@ -157,8 +157,154 @@ jobs:
               return built, err''')
           PY
           gofmt -w api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/inboundbuilder.go
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('../core/common/protocol/http/headers.go')
+          s = p.read_text()
+          assert s.count('"net/http"') == 1
+          s = s.replace('"net/http"', '"net/http"\n\t"net/netip"')
+          marker = 'func ApplyTrustedXForwardedFor(header http.Header, trusted []string, remoteAddr net.Addr) net.Addr {'
+          assert s.count(marker) == 1
+          s = s.replace(marker, marker + '''
+              // VDT: trust Cloudflare visitor headers only on Cloudflare peer IPs.
+              for _, t := range trusted {
+                  if strings.EqualFold(t, "CF-Connecting-IP") {
+                      return applyCloudflareVisitorIP(header, remoteAddr)
+                  }
+              }
+          ''')
+          p.write_text(s)
+          p = Path('../core/common/protocol/http/vdt_cloudflare.go')
+          p.write_text('''package http
+
+          import (
+              "net/http"
+              "net/netip"
+              "strings"
+
+              "github.com/xtls/xray-core/common/net"
+          )
+
+          // Published Cloudflare origin-facing IP ranges, verified 2026-12-01.
+          // https://www.cloudflare.com/ips-v4 and /ips-v6
+          var cloudflarePrefixes = func() []netip.Prefix {
+              ranges := []string{
+                  "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+                  "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+                  "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+                  "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+                  "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+                  "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+                  "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+              }
+              out := make([]netip.Prefix, 0, len(ranges))
+              for _, r := range ranges { out = append(out, netip.MustParsePrefix(r)) }
+              return out
+          }()
+
+          func applyCloudflareVisitorIP(header http.Header, remoteAddr net.Addr) net.Addr {
+              if remoteAddr == nil { return remoteAddr }
+              host, _, err := net.SplitHostPort(remoteAddr.String())
+              if err != nil { return remoteAddr }
+              peer, err := netip.ParseAddr(host)
+              if err != nil { return remoteAddr }
+              peer = peer.Unmap().WithZone("")
+              allowed := false
+              for _, p := range cloudflarePrefixes {
+                  if p.Contains(peer) { allowed = true; break }
+              }
+              if !allowed { return remoteAddr }
+              values := header.Values("CF-Connecting-IP")
+              if len(values) != 1 { return remoteAddr }
+              visitor, err := netip.ParseAddr(strings.TrimSpace(values[0]))
+              if err != nil || visitor.Zone() != "" { return remoteAddr }
+              visitor = visitor.Unmap()
+              if !visitor.IsGlobalUnicast() || visitor.IsPrivate() { return remoteAddr }
+              return &net.TCPAddr{IP: visitor.AsSlice(), Port: 0}
+          }
+          ''')
+          # No change to other callers of the original helper.
+          p = Path('../core/common/protocol/http/headers.go')
+          p.write_text(p.read_text().replace('\n\t"net/netip"', ''))
+          p = Path('../core/common/protocol/http/vdt_cloudflare_test.go')
+          p.write_text('''package http
+
+          import (
+              "net/http"
+              stdnet "net"
+              "testing"
+          )
+
+          func TestVDTCloudflareVisitorIP(t *testing.T) {
+              for _, tc := range []struct{
+                  name, peer, visitor, xff, want string
+              }{
+                  {"cloudflare", "172.68.211.168", "8.8.8.8", "1.1.1.1, 8.8.8.8", "8.8.8.8"},
+                  {"cloudflare-v6", "2606:4700::1", "2001:4860::8888", "1.1.1.1", "2001:4860::8888"},
+                  {"direct-spoof", "9.9.9.9", "8.8.8.8", "8.8.8.8", "9.9.9.9"},
+                  {"missing-header", "172.68.211.168", "", "8.8.8.8", "172.68.211.168"},
+                  {"invalid-header", "172.68.211.168", "8.8.8.8, 1.1.1.1", "8.8.8.8", "172.68.211.168"},
+                  {"private-header", "172.68.211.168", "10.0.0.1", "", "172.68.211.168"},
+                  {"direct-no-header", "9.9.9.9", "", "", "9.9.9.9"},
+              } {
+                  t.Run(tc.name, func(t *testing.T) {
+                      h := make(http.Header)
+                      if tc.visitor != "" { h.Set("CF-Connecting-IP", tc.visitor) }
+                      if tc.xff != "" { h.Set("X-Forwarded-For", tc.xff) }
+                      addr := &stdnet.TCPAddr{IP: stdnet.ParseIP(tc.peer), Port: 12345}
+                      got := ApplyTrustedXForwardedFor(h, []string{"CF-Connecting-IP"}, addr)
+                      host, _, err := stdnet.SplitHostPort(got.String())
+                      if err != nil || host != tc.want { t.Fatalf("got %v, want %s", got, tc.want) }
+                  })
+              }
+          }
+          ''')
+          p = Path('service/controller/inboundbuilder.go')
+          s = p.read_text()
+          marker = '\tinboundDetourConfig.StreamSetting = streamSetting'
+          assert s.count(marker) == 1
+          s = s.replace(marker, '''    // VDT: restore real IP only for HTTP transports, with peer validation in core.
+              switch networkType {
+              case "websocket", "ws", "httpupgrade", "splithttp", "xhttp":
+                  if streamSetting.SocketSettings == nil {
+                      streamSetting.SocketSettings = &conf.SocketConfig{}
+                  }
+                  streamSetting.SocketSettings.TrustedXForwardedFor = []string{"CF-Connecting-IP"}
+              }
+          ''' + marker)
+          p.write_text(s)
+          PY
+          gofmt -w service/controller/inboundbuilder.go ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudflare.go ../core/common/protocol/http/vdt_cloudflare_test.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
+          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloudflareVisitorIP      - name: Compile Linux amd64 and verify
+        shell: bash
+        working-directory: xrayr
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o ../dist/XrayR-linux-amd64 .
+          cd ../dist
+          ./XrayR-linux-amd64 version | tee version.txt
+          grep -Fq '0.9.6' version.txt
+          go version -m XrayR-linux-amd64 | tee build-info.txt
+          grep -Fq 'github.com/xtls/xray-core' build-info.txt
+          sha256sum XrayR-linux-amd64 > SHA256SUMS
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=api-compat-v6-cloudflare-real-ip-vless-encryption-xhttp' > manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XrayR-core-test-linux-amd64
+          path: dist/
+      - name: Publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="xrayr-core-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental build. Compilation, version smoke test and Cloudflare visitor-IP unit tests; live VPN requires separate validation."
+ -count=1
       - name: Compile Linux amd64 and verify
         shell: bash
         working-directory: xrayr
