@@ -407,7 +407,8 @@ jobs:
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
           go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP$' -count=1
-          VDT_TEST_REDIS=127.0.0.1:6379 go test ./common/limiter -run '^TestVDTSmartMonitorRedis
+          VDT_TEST_REDIS=127.0.0.1:6379 go test ./common/limiter -run '^TestVDTSmartMonitorRedis$' -count=1
+      - name: Compile Linux amd64 and verify
         shell: bash
         working-directory: xrayr
         run: |
@@ -434,31 +435,3 @@ jobs:
           set -euo pipefail
           tag="xrayr-v8-monitor-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental monitor-only build. No new rejection or account bans. Redis policy test and CDN real-IP tests; live VPN requires separate validation."
- -count=1
-      - name: Compile Linux amd64 and verify
-        shell: bash
-        working-directory: xrayr
-        run: |
-          set -euo pipefail
-          mkdir -p ../dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o ../dist/XrayR-linux-amd64 .
-          cd ../dist
-          ./XrayR-linux-amd64 version | tee version.txt
-          grep -Fq '0.9.6' version.txt
-          go version -m XrayR-linux-amd64 | tee build-info.txt
-          grep -Fq 'github.com/xtls/xray-core' build-info.txt
-          sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=api-compat-v7-cloudflare-cloudfront-real-ip-vless-encryption-xhttp' > manifest.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: XrayR-core-test-linux-amd64
-          path: dist/
-      - name: Publish experimental prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="xrayr-core-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental build. Compilation, version smoke test, Cloudflare and CloudFront real-IP unit tests; live VPN requires separate validation."
