@@ -79,6 +79,84 @@ jobs:
           change('service/controller/userbuilder.go', 'return shadowsocks.CipherType_NONE', 'return shadowsocks.CipherType_UNKNOWN')
           PY
           gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go app/mydispatcher/default.go app/mydispatcher/fakednssniffer.go service/controller/control.go service/controller/userbuilder.go service/controller/inboundbuilder.go
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new, count=1):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == count, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+          model = 'api/newV2board/model.go'
+          change(model, 'type v2ray struct {', '''type vlessEncryptionSettings struct {
+              Mode string `json:"mode"`
+              RTT string `json:"rtt"`
+              Ticket string `json:"ticket"`
+              PrivateKey string `json:"private_key"`
+              ServerPadding string `json:"server_padding"`
+          }
+          type v2ray struct {
+              Encryption string `json:"encryption"`
+              EncryptionSettings vlessEncryptionSettings `json:"encryption_settings"`
+          ''')
+          change(model, 'VlessNetworkSettings struct {', 'VlessNetworkSettings *struct {')
+          change(model, 'ServiceName string           '+chr(96)+'json:"serviceName"'+chr(96), 'ServiceName string '+chr(96)+'json:"serviceName"'+chr(96)+'\n\t\tMode string '+chr(96)+'json:"mode"'+chr(96)+'\n\t\tExtra json.RawMessage '+chr(96)+'json:"extra"'+chr(96), 2)
+          change('api/apimodel.go', 'VlessFlow           string\n', 'VlessFlow           string\n\tVlessDecryption string\n\tXHTTPMode string\n\tXHTTPExtra json.RawMessage\n')
+          parser = 'api/newV2board/v2board.go'
+          change(parser, '"encoding/json"', '"encoding/json"\n\t"encoding/base64"')
+          change(parser, 'if c.EnableVless {\n\t\ts.NetworkSettings = s.VlessNetworkSettings\n\t}', '''if (c.EnableVless || strings.EqualFold(c.NodeType, "vless")) && s.VlessNetworkSettings != nil {
+                  s.NetworkSettings = *s.VlessNetworkSettings
+              }
+              decryption := "none"
+              if c.EnableVless || strings.EqualFold(c.NodeType, "vless") {
+                  switch s.Encryption {
+                  case "", "none":
+                  case "mlkem768x25519plus":
+                      e := s.EncryptionSettings
+                      if e.Mode == "" { e.Mode = "native" }
+                      if e.Mode != "native" && e.Mode != "xorpub" && e.Mode != "random" {
+                          return nil, fmt.Errorf("invalid VLESS encryption mode")
+                      }
+                      if e.RTT == "" { e.RTT = "1rtt" }
+                      if e.RTT == "1rtt" { e.Ticket = "0s" } else if e.RTT == "0rtt" {
+                          if e.Ticket == "" { e.Ticket = "600s" }
+                      } else { return nil, fmt.Errorf("invalid VLESS encryption RTT") }
+                      if ok, _ := regexp.MatchString("^[0-9]+(-[0-9]+)?s$", e.Ticket); !ok {
+                          return nil, fmt.Errorf("invalid VLESS encryption ticket")
+                      }
+                      key, err := base64.RawURLEncoding.DecodeString(e.PrivateKey)
+                      if err != nil || (len(key) != 32 && len(key) != 64) {
+                          return nil, fmt.Errorf("invalid VLESS encryption server key")
+                      }
+                      parts := []string{s.Encryption, e.Mode, e.Ticket}
+                      if e.ServerPadding != "" { parts = append(parts, e.ServerPadding) }
+                      decryption = strings.Join(append(parts, e.PrivateKey), ".")
+                      if _, err := (&conf.VLessInboundConfig{Decryption: decryption}).Build(); err != nil {
+                          return nil, fmt.Errorf("invalid VLESS decryption configuration")
+                      }
+                  default:
+                      return nil, fmt.Errorf("unsupported VLESS encryption type")
+                  }
+              }''')
+          change(parser, 'case "httpupgrade", "splithttp":', 'case "httpupgrade", "splithttp", "xhttp":')
+          change(parser, 'VlessFlow:         s.VlessFlow,', 'VlessFlow:         s.VlessFlow,\n\t\tVlessDecryption: decryption,\n\t\tXHTTPMode: s.NetworkSettings.Mode,\n\t\tXHTTPExtra: s.NetworkSettings.Extra,')
+          change(parser, 'json.Unmarshal(b, server)', 'if err := json.Unmarshal(b, server); err != nil { return nil, fmt.Errorf("invalid node config JSON") }')
+          change(parser, 'return nil, fmt.Errorf("parse node info failed: %s, \\nError: %v", res.String(), err)', 'return nil, fmt.Errorf("parse node info failed: %v", err)')
+          inbound = 'service/controller/inboundbuilder.go'
+          change(inbound, 'protocol = "vless"', '''protocol = "vless"
+                  decryption := nodeInfo.VlessDecryption
+                  if decryption == "" { decryption = "none" }
+                  if decryption != "none" && config.EnableFallback {
+                      return nil, fmt.Errorf("VLESS encryption cannot be combined with fallback")
+                  }''')
+          change(inbound, 'Decryption: "none",', 'Decryption: decryption,', 2)
+          change(inbound, 'splithttpSetting := &conf.SplitHTTPConfig{\n\t\t\tPath: nodeInfo.Path,\n\t\t\tHost: nodeInfo.Host,\n\t\t}', 'splithttpSetting := &conf.SplitHTTPConfig{\n\t\t\tPath: nodeInfo.Path,\n\t\t\tHost: nodeInfo.Host,\n\t\t\tMode: nodeInfo.XHTTPMode,\n\t\t\tExtra: nodeInfo.XHTTPExtra,\n\t\t}')
+          change(inbound, 'return inboundDetourConfig.Build()', '''built, err := inboundDetourConfig.Build()
+              if err != nil && nodeInfo.VlessDecryption != "" && nodeInfo.VlessDecryption != "none" {
+                  return nil, fmt.Errorf("encrypted VLESS inbound configuration failed (details suppressed to protect server key)")
+              }
+              return built, err''')
+          PY
+          gofmt -w api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/inboundbuilder.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
       - name: Compile Linux amd64 and verify
@@ -94,7 +172,7 @@ jobs:
           go version -m XrayR-linux-amd64 | tee build-info.txt
           grep -Fq 'github.com/xtls/xray-core' build-info.txt
           sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=disable-quic-sniffer-and-api-compat-v4' > manifest.txt
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=api-compat-v5-vless-encryption-xhttp' > manifest.txt
       - uses: actions/upload-artifact@v4
         with:
           name: XrayR-core-test-linux-amd64
