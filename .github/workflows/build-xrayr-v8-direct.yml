@@ -1,4 +1,4 @@
-name: Build XrayR V8 Direct IP API pilot
+name: Build XrayR V8.1 Direct IP API pilot
 on:
   workflow_dispatch:
   push:
@@ -411,10 +411,50 @@ jobs:
           Path('../core/common/protocol/http/vdt_cdn_address.go').write_text("package http\nimport \"net/netip\"\nfunc VDTIsCDNAddress(a netip.Addr)bool{\n a=a.Unmap()\n for _,p:=range cloudflarePrefixes {if p.Contains(a){return true}}\n for _,p:=range cloudfrontOriginPrefixes {if p.Contains(a){return true}}\n return false\n}\n")
           PY
           gofmt -w common/limiter/vdt_direct*.go common/limiter/limiter.go app/mydispatcher/vdt_activity.go app/mydispatcher/default.go api/newV2board/vdt_direct.go api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/controller.go ../core/common/protocol/http/vdt_cdn_address.go
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new, count=1):
+              p=Path(path)
+              s=p.read_text()
+              assert s.count(old)==count,(path,old,s.count(old))
+              p.write_text(s.replace(old,new))
+          core='../core/app/dispatcher/'
+          Path(core+'vdt_activity.go').write_text("package dispatcher\nimport (\n \"context\"\n \"sync\"\n \"github.com/xtls/xray-core/common/session\"\n \"github.com/xtls/xray-core/features/stats\"\n)\ntype VDTActivityHook func(tag,email,ip string,port int) func()\nvar vdtHooks sync.Map\nfunc VDTRegisterActivity(sm stats.Manager, hook VDTActivityHook) {\n if sm!=nil && hook!=nil {vdtHooks.Store(sm,hook)}\n}\nfunc VDTUnregisterActivity(sm stats.Manager) {\n if sm!=nil {vdtHooks.Delete(sm)}\n}\nfunc vdtActivity(ctx context.Context, sm stats.Manager) func(){\n if sm==nil {return nil}\n h,ok:=vdtHooks.Load(sm);if !ok{return nil}\n in:=session.InboundFromContext(ctx)\n if in==nil||in.User==nil||in.User.Email==\"\"||in.Source.Address==nil||!in.Source.Address.Family().IsIP(){return nil}\n return h.(VDTActivityHook)(in.Tag,in.User.Email,in.Source.Address.IP().String(),int(in.Source.Port))\n}\n")
+          Path(core+'vdt_activity_test.go').write_text("package dispatcher\nimport (\n \"context\"\n \"testing\"\n \"github.com/xtls/xray-core/common/net\"\n \"github.com/xtls/xray-core/common/protocol\"\n \"github.com/xtls/xray-core/common/session\"\n \"github.com/xtls/xray-core/features/stats\"\n)\nfunc TestVDTOfficialActivity(t *testing.T){\n sm:=&stats.NoopManager{}\n n:=0\n VDTRegisterActivity(sm,func(tag,email,ip string,port int)func(){\n  if tag!=\"test\"||email!=\"test|u|42\"||ip!=\"8.8.8.8\"||port!=0 {t.Fatalf(\"bad metadata %s %s %s %d\",tag,email,ip,port)}\n  return func(){n++}\n })\n defer VDTUnregisterActivity(sm)\n if vdtActivity(context.Background(),sm)!=nil{t.Fatal(\"anonymous observed\")}\n ctx:=session.ContextWithInbound(context.Background(),&session.Inbound{Tag:\"test\",User:&protocol.MemoryUser{Email:\"test|u|42\"},Source:net.TCPDestination(net.ParseAddress(\"8.8.8.8\"),0)})\n touch:=vdtActivity(ctx,sm)\n if touch==nil{t.Fatal(\"missing hook\")};touch()\n if n!=1{t.Fatal(n)}\n VDTUnregisterActivity(sm)\n if vdtActivity(ctx,sm)!=nil{t.Fatal(\"unregister failed\")}\n}\n")
+          change('app/mydispatcher/default.go', 'd.Limiter = limiter.New()', 'd.Limiter = limiter.New()\n\tdispatcher.VDTRegisterActivity(sm, d.Limiter.VDTActivity)')
+          change('app/mydispatcher/default.go', 'func (d *DefaultDispatcher) Close() error {\n\treturn nil', 'func (d *DefaultDispatcher) Close() error {\n\tdispatcher.VDTUnregisterActivity(d.stats)\n\treturn nil')
+          change(core+'stats.go', 'type SizeStatWriter struct {', 'type SizeStatWriter struct {\n\tVDTTouch func()')
+          change(core+'stats.go', 'w.Counter.Add(int64(mb.Len()))\n\treturn w.Writer.WriteMultiBuffer(mb)', 'n := mb.Len()\n\tw.Counter.Add(int64(n))\n\terr := w.Writer.WriteMultiBuffer(mb)\n\tif err == nil && n > 0 && w.VDTTouch != nil { w.VDTTouch() }\n\treturn err')
+          change('../core/common/buf/io.go', 'type TimeoutWrapperReader struct {', 'type TimeoutWrapperReader struct {\n\tVDTTouch func()')
+          p=Path('../core/common/buf/io.go')
+          s=p.read_text()
+          start=s.index('func (r *TimeoutWrapperReader) ReadMultiBuffer()')
+          end=s.index('// Writer extends',start)
+          part=s[start:end]
+          assert part.count('return r.mb, r.err')==3
+          part=part.replace('return r.mb, r.err','if r.VDTTouch != nil && r.mb.Len() > 0 { r.VDTTouch() }\n\t\treturn r.mb, r.err')
+          p.write_text(s[:start]+part+s[end:])
+          change(core+'default.go', '\treturn inboundLink, outboundLink\n}', '''    if touch := vdtActivity(ctx, d.stats); touch != nil {
+                  touch()
+                  if w, ok := inboundLink.Writer.(*SizeStatWriter); ok { w.VDTTouch = touch }
+                  if w, ok := outboundLink.Writer.(*SizeStatWriter); ok { w.VDTTouch = touch }
+              }
+          \treturn inboundLink, outboundLink
+          }''')
+          change(core+'default.go', '\treturn link\n}', '''    if touch := vdtActivity(ctx, statsManager); touch != nil {
+                  touch()
+                  if r, ok := link.Reader.(*buf.TimeoutWrapperReader); ok { r.VDTTouch = touch }
+                  if w, ok := link.Writer.(*SizeStatWriter); ok { w.VDTTouch = touch }
+              }
+          \treturn link
+          }''')
+          PY
+          gofmt -w app/mydispatcher/default.go ../core/app/dispatcher/vdt_activity*.go ../core/app/dispatcher/default.go ../core/app/dispatcher/stats.go ../core/common/buf/io.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
           go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP$' -count=1
           go test ./common/limiter -run '^TestVDTDirect' -count=1
+          go test github.com/xtls/xray-core/app/dispatcher -run '^Test(VDTOfficialActivity|StatsWriter)$' -count=1
       - name: Compile Linux amd64 and verify
         shell: bash
         working-directory: xrayr
@@ -428,7 +468,7 @@ jobs:
           go version -m XrayR-linux-amd64 | tee build-info.txt
           grep -Fq 'github.com/xtls/xray-core' build-info.txt
           sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8-direct-ip-shadow-v7-base' > manifest.txt
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8.1-direct-official-dispatcher-shadow-v7-base' > manifest.txt
       - uses: actions/upload-artifact@v4
         with:
           name: XrayR-v8-direct-linux-amd64
@@ -440,5 +480,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="xrayr-v8-direct-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental direct API shadow telemetry only; no new enforcement. CDN and activity snapshot tests; live VPN requires separate validation."
+          tag="xrayr-v8.1-direct-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental direct API shadow telemetry only; no new enforcement. CDN, official dispatcher and activity snapshot tests; live VPN requires separate validation."
