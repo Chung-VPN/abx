@@ -1,0 +1,444 @@
+name: Build XrayR V8 Direct IP API pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [v8-direct-ip-api]
+    paths: ['.github/workflows/build-xrayr-v8-direct.yml']
+permissions:
+  contents: write
+concurrency:
+  group: xrayr-v8-direct
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Fetch pinned upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init xrayr
+          git -C xrayr fetch --depth=1 https://github.com/XrayR-project/XrayR.git bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a
+          git -C xrayr checkout --detach FETCH_HEAD
+          git init core
+          git -C core fetch --depth=1 https://github.com/XTLS/Xray-core.git 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          git -C core checkout --detach FETCH_HEAD
+          test "$(git -C xrayr rev-parse HEAD)" = bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a
+          test "$(git -C core rev-parse HEAD)" = 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+      - name: Apply QUIC sniff workaround and pin core
+        shell: bash
+        working-directory: xrayr
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/mydispatcher/sniffer.go')
+          lines = p.read_text().splitlines(keepends=True)
+          for pattern in ['"github.com/xtls/xray-core/common/protocol/quic"', 'quic.SniffQUIC(']:
+              assert sum(pattern in x for x in lines) == 1, pattern
+              lines = [x for x in lines if pattern not in x]
+          p.write_text(''.join(lines))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('cmd/distro/all/all.go')
+          lines = p.read_text().splitlines(keepends=True)
+          for name in ('srtp', 'tls', 'utp', 'wechat', 'wireguard'):
+              pattern = '"github.com/xtls/xray-core/transport/internet/headers/' + name + '"'
+              assert sum(pattern in x for x in lines) == 1, pattern
+              lines = [x for x in lines if pattern not in x]
+          p.write_text(''.join(lines))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new, count):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == count, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+          change('app/mydispatcher/default.go', 'stats.GetOrRegisterCounter(d.stats, name)', 'd.stats.GetOrRegisterCounter(name)', 2)
+          change('app/mydispatcher/default.go', '\tfor _, d := range request.ExcludeForDomain {\n\t\tif strings.ToLower(domain) == d {\n\t\t\treturn false\n\t\t}\n\t}', '\tif domain == "" {\n\t\treturn false\n\t}\n\tif request.ExcludeForDomain != nil && request.ExcludeForDomain.MatchAny(strings.ToLower(domain)) {\n\t\treturn false\n\t}\n\tif request.ExcludeForIP != nil && destination.Address.Family().IsIP() && request.ExcludeForIP.Match(destination.Address.IP()) {\n\t\treturn false\n\t}', 1)
+          change('app/mydispatcher/fakednssniffer.go', '").AtError()', '")', 1)
+          change('service/controller/control.go', 'stats.GetOrRegisterCounter(c.stm, ', 'c.stm.GetOrRegisterCounter(', 2)
+          change('service/controller/userbuilder.go', '").AtWarning()', '")', 2)
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+          change('service/controller/inboundbuilder.go', 'DestOverride: &conf.StringList{"http", "tls", "quic", "fakedns"},', 'DestOverride: conf.StringList{"http", "tls", "fakedns"},')
+          change('service/controller/inboundbuilder.go', '\t\tproxySetting.IVCheck = true\n\t\tif config.DisableIVCheck {\n\t\t\tproxySetting.IVCheck = false\n\t\t}', '\t\t// Core removed legacy SS IV replay checking. Do not silently weaken existing settings.\n\t\tif !C.Contains(shadowaead_2022.List, cipher) && !config.DisableIVCheck {\n\t\t\treturn nil, fmt.Errorf("legacy Shadowsocks IVCheck unsupported by core 26.11.9; use Shadowsocks 2022 or VLESS")\n\t\t}')
+          change('service/controller/userbuilder.go', 'return shadowsocks.CipherType_NONE', 'return shadowsocks.CipherType_UNKNOWN')
+          PY
+          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go app/mydispatcher/default.go app/mydispatcher/fakednssniffer.go service/controller/control.go service/controller/userbuilder.go service/controller/inboundbuilder.go
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new, count=1):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(old) == count, (path, old, s.count(old))
+              p.write_text(s.replace(old, new))
+          model = 'api/newV2board/model.go'
+          change(model, 'type v2ray struct {', '''type vlessEncryptionSettings struct {
+              Mode string `json:"mode"`
+              RTT string `json:"rtt"`
+              Ticket string `json:"ticket"`
+              PrivateKey string `json:"private_key"`
+              ServerPadding string `json:"server_padding"`
+          }
+          type v2ray struct {
+              Encryption string `json:"encryption"`
+              EncryptionSettings vlessEncryptionSettings `json:"encryption_settings"`
+          ''')
+          change(model, 'VlessNetworkSettings struct {', 'VlessNetworkSettings *struct {')
+          change(model, 'ServiceName string           '+chr(96)+'json:"serviceName"'+chr(96), 'ServiceName string '+chr(96)+'json:"serviceName"'+chr(96)+'\n\t\tMode string '+chr(96)+'json:"mode"'+chr(96)+'\n\t\tExtra json.RawMessage '+chr(96)+'json:"extra"'+chr(96), 2)
+          change('api/apimodel.go', 'VlessFlow           string\n', 'VlessFlow           string\n\tVlessDecryption string\n\tXHTTPMode string\n\tXHTTPExtra json.RawMessage\n')
+          parser = 'api/newV2board/v2board.go'
+          change(parser, '"encoding/json"', '"encoding/json"\n\t"encoding/base64"')
+          change(parser, 'if c.EnableVless {\n\t\ts.NetworkSettings = s.VlessNetworkSettings\n\t}', '''if (c.EnableVless || strings.EqualFold(c.NodeType, "vless")) && s.VlessNetworkSettings != nil {
+                  s.NetworkSettings = *s.VlessNetworkSettings
+              }
+              decryption := "none"
+              if c.EnableVless || strings.EqualFold(c.NodeType, "vless") {
+                  switch s.Encryption {
+                  case "", "none":
+                  case "mlkem768x25519plus":
+                      e := s.EncryptionSettings
+                      if e.Mode == "" { e.Mode = "native" }
+                      if e.Mode != "native" && e.Mode != "xorpub" && e.Mode != "random" {
+                          return nil, fmt.Errorf("invalid VLESS encryption mode")
+                      }
+                      if e.RTT == "" { e.RTT = "1rtt" }
+                      if e.RTT == "1rtt" { e.Ticket = "0s" } else if e.RTT == "0rtt" {
+                          if e.Ticket == "" { e.Ticket = "600s" }
+                      } else { return nil, fmt.Errorf("invalid VLESS encryption RTT") }
+                      if ok, _ := regexp.MatchString("^[0-9]+(-[0-9]+)?s$", e.Ticket); !ok {
+                          return nil, fmt.Errorf("invalid VLESS encryption ticket")
+                      }
+                      key, err := base64.RawURLEncoding.DecodeString(e.PrivateKey)
+                      if err != nil || (len(key) != 32 && len(key) != 64) {
+                          return nil, fmt.Errorf("invalid VLESS encryption server key")
+                      }
+                      parts := []string{s.Encryption, e.Mode, e.Ticket}
+                      if e.ServerPadding != "" { parts = append(parts, e.ServerPadding) }
+                      decryption = strings.Join(append(parts, e.PrivateKey), ".")
+                      if _, err := (&conf.VLessInboundConfig{Decryption: decryption}).Build(); err != nil {
+                          return nil, fmt.Errorf("invalid VLESS decryption configuration")
+                      }
+                  default:
+                      return nil, fmt.Errorf("unsupported VLESS encryption type")
+                  }
+              }''')
+          change(parser, 'case "httpupgrade", "splithttp":', 'case "httpupgrade", "splithttp", "xhttp":')
+          change(parser, 'VlessFlow:         s.VlessFlow,', 'VlessFlow:         s.VlessFlow,\n\t\tVlessDecryption: decryption,\n\t\tXHTTPMode: s.NetworkSettings.Mode,\n\t\tXHTTPExtra: s.NetworkSettings.Extra,')
+          change(parser, 'json.Unmarshal(b, server)', 'if err := json.Unmarshal(b, server); err != nil { return nil, fmt.Errorf("invalid node config JSON") }')
+          change(parser, 'return nil, fmt.Errorf("parse node info failed: %s, \\nError: %v", res.String(), err)', 'return nil, fmt.Errorf("parse node info failed: %v", err)')
+          inbound = 'service/controller/inboundbuilder.go'
+          change(inbound, 'protocol = "vless"', '''protocol = "vless"
+                  decryption := nodeInfo.VlessDecryption
+                  if decryption == "" { decryption = "none" }
+                  if decryption != "none" && config.EnableFallback {
+                      return nil, fmt.Errorf("VLESS encryption cannot be combined with fallback")
+                  }''')
+          change(inbound, 'Decryption: "none",', 'Decryption: decryption,', 2)
+          change(inbound, 'splithttpSetting := &conf.SplitHTTPConfig{\n\t\t\tPath: nodeInfo.Path,\n\t\t\tHost: nodeInfo.Host,\n\t\t}', 'splithttpSetting := &conf.SplitHTTPConfig{\n\t\t\tPath: nodeInfo.Path,\n\t\t\tHost: nodeInfo.Host,\n\t\t\tMode: nodeInfo.XHTTPMode,\n\t\t\tExtra: nodeInfo.XHTTPExtra,\n\t\t}')
+          change(inbound, 'return inboundDetourConfig.Build()', '''built, err := inboundDetourConfig.Build()
+              if err != nil && nodeInfo.VlessDecryption != "" && nodeInfo.VlessDecryption != "none" {
+                  return nil, fmt.Errorf("encrypted VLESS inbound configuration failed (details suppressed to protect server key)")
+              }
+              return built, err''')
+          PY
+          gofmt -w api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/inboundbuilder.go
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('../core/common/protocol/http/headers.go')
+          s = p.read_text()
+          assert s.count('"net/http"') == 1
+          marker = 'func ApplyTrustedXForwardedFor(header http.Header, trusted []string, remoteAddr net.Addr) net.Addr {'
+          assert s.count(marker) == 1
+          s = s.replace(marker, marker + '''
+              // VDT: trust Cloudflare visitor headers only on Cloudflare peer IPs.
+              for _, t := range trusted {
+                  if strings.EqualFold(t, "CF-Connecting-IP") {
+                      return applyCloudflareVisitorIP(header, remoteAddr)
+                  }
+              }
+          ''')
+          p.write_text(s)
+          p = Path('../core/common/protocol/http/vdt_cloudflare.go')
+          p.write_text('''package http
+
+          import (
+              "net/http"
+              "net/netip"
+              stdnet "net"
+              "strings"
+
+              "github.com/xtls/xray-core/common/net"
+          )
+
+          // Published Cloudflare origin-facing IP ranges, verified 2026-12-01.
+          // https://www.cloudflare.com/ips-v4 and /ips-v6
+          var cloudflarePrefixes = func() []netip.Prefix {
+              ranges := []string{
+                  "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+                  "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+                  "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+                  "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+                  "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+                  "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+                  "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+              }
+              out := make([]netip.Prefix, 0, len(ranges))
+              for _, r := range ranges { out = append(out, netip.MustParsePrefix(r)) }
+              return out
+          }()
+
+          func applyCloudflareVisitorIP(header http.Header, remoteAddr net.Addr) net.Addr {
+              if remoteAddr == nil { return remoteAddr }
+              host, _, err := stdnet.SplitHostPort(remoteAddr.String())
+              if err != nil { return remoteAddr }
+              peer, err := netip.ParseAddr(host)
+              if err != nil { return remoteAddr }
+              peer = peer.Unmap().WithZone("")
+              allowed := false
+              for _, p := range cloudflarePrefixes {
+                  if p.Contains(peer) { allowed = true; break }
+              }
+              if !allowed { return remoteAddr }
+              values := header.Values("CF-Connecting-IP")
+              if len(values) != 1 { return remoteAddr }
+              visitor, err := netip.ParseAddr(strings.TrimSpace(values[0]))
+              if err != nil || visitor.Zone() != "" { return remoteAddr }
+              visitor = visitor.Unmap()
+              if !visitor.IsGlobalUnicast() || visitor.IsPrivate() { return remoteAddr }
+              return &net.TCPAddr{IP: visitor.AsSlice(), Port: 0}
+          }
+          ''')
+          # No change to other callers of the original helper.
+          p = Path('../core/common/protocol/http/headers.go')
+          p = Path('../core/common/protocol/http/vdt_cloudflare_test.go')
+          p.write_text('''package http
+
+          import (
+              "net/http"
+              stdnet "net"
+              "testing"
+          )
+
+          func TestVDTCloudflareVisitorIP(t *testing.T) {
+              for _, tc := range []struct{
+                  name, peer, visitor, xff, want string
+              }{
+                  {"cloudflare", "172.68.211.168", "8.8.8.8", "1.1.1.1, 8.8.8.8", "8.8.8.8"},
+                  {"cloudflare-v6", "2606:4700::1", "2001:4860::8888", "1.1.1.1", "2001:4860::8888"},
+                  {"direct-spoof", "9.9.9.9", "8.8.8.8", "8.8.8.8", "9.9.9.9"},
+                  {"missing-header", "172.68.211.168", "", "8.8.8.8", "172.68.211.168"},
+                  {"invalid-header", "172.68.211.168", "8.8.8.8, 1.1.1.1", "8.8.8.8", "172.68.211.168"},
+                  {"private-header", "172.68.211.168", "10.0.0.1", "", "172.68.211.168"},
+                  {"direct-no-header", "9.9.9.9", "", "", "9.9.9.9"},
+              } {
+                  t.Run(tc.name, func(t *testing.T) {
+                      h := make(http.Header)
+                      if tc.visitor != "" { h.Set("CF-Connecting-IP", tc.visitor) }
+                      if tc.xff != "" { h.Set("X-Forwarded-For", tc.xff) }
+                      addr := &stdnet.TCPAddr{IP: stdnet.ParseIP(tc.peer), Port: 12345}
+                      got := ApplyTrustedXForwardedFor(h, []string{"CF-Connecting-IP"}, addr)
+                      host, _, err := stdnet.SplitHostPort(got.String())
+                      if err != nil || host != tc.want { t.Fatalf("got %v, want %s", got, tc.want) }
+                  })
+              }
+          }
+          ''')
+          p = Path('service/controller/inboundbuilder.go')
+          s = p.read_text()
+          marker = '\tinboundDetourConfig.StreamSetting = streamSetting'
+          assert s.count(marker) == 1
+          s = s.replace(marker, '''    // VDT: restore real IP only for HTTP transports, with peer validation in core.
+              switch networkType {
+              case "websocket", "ws", "httpupgrade", "splithttp", "xhttp":
+                  if streamSetting.SocketSettings == nil {
+                      streamSetting.SocketSettings = &conf.SocketConfig{}
+                  }
+                  streamSetting.SocketSettings.TrustedXForwardedFor = []string{"CF-Connecting-IP"}
+              }
+          ''' + marker)
+          p.write_text(s)
+          PY
+          gofmt -w service/controller/inboundbuilder.go ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudflare.go ../core/common/protocol/http/vdt_cloudflare_test.go
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 https://ip-ranges.amazonaws.com/ip-ranges.json -o /tmp/vdt-aws-ip-ranges.json
+          python3 - <<'PY'
+          import json, ipaddress
+          from pathlib import Path
+          doc = json.loads(Path('/tmp/vdt-aws-ip-ranges.json').read_text())
+          ranges = sorted({str(ipaddress.ip_network(row[key], strict=True))
+              for field, key in [('prefixes', 'ip_prefix'), ('ipv6_prefixes', 'ipv6_prefix')]
+              for row in doc[field] if row['service'] == 'CLOUDFRONT_ORIGIN_FACING'})
+          assert any(':' not in p for p in ranges) and any(':' in p for p in ranges)
+          base = Path('../core/common/protocol/http')
+          (base / 'vdt_cloudfront_ranges.go').write_text('package http\n\nimport "net/netip"\n\n// AWS CLOUDFRONT_ORIGIN_FACING, generated at build time.\nvar cloudfrontOriginPrefixes = []netip.Prefix{\n' + ''.join('\tnetip.MustParsePrefix(' + json.dumps(p) + '),\n' for p in ranges) + '}\n')
+          print('CloudFront origin-facing prefixes:', len(ranges), 'AWS createDate:', doc.get('createDate'))
+          (base / 'vdt_cloudfront.go').write_text('''package http
+
+          import (
+              "net/http"
+              "net/netip"
+              stdnet "net"
+              "strings"
+              "github.com/xtls/xray-core/common/net"
+          )
+
+          // Only trust AWS origin-facing peers. The last XFF entry is the viewer
+          // address appended by CloudFront for a direct custom origin.
+          // Do not trust earlier viewer-supplied XFF entries.
+          func applyCloudfrontVisitorIP(header http.Header, remoteAddr net.Addr) (net.Addr, bool) {
+              if remoteAddr == nil { return remoteAddr, false }
+              host, _, err := stdnet.SplitHostPort(remoteAddr.String())
+              if err != nil { return remoteAddr, false }
+              peer, err := netip.ParseAddr(host)
+              if err != nil { return remoteAddr, false }
+              peer = peer.Unmap().WithZone("")
+              allowed := false
+              for _, p := range cloudfrontOriginPrefixes {
+                  if p.Contains(peer) { allowed = true; break }
+              }
+              if !allowed { return remoteAddr, false }
+              values := header.Values("X-Forwarded-For")
+              if len(values) == 0 { return remoteAddr, true }
+              // HTTP combines repeated header field lines in arrival order.
+              last := values[len(values)-1]
+              if i := strings.LastIndexByte(last, ','); i >= 0 { last = last[i+1:] }
+              visitor, err := netip.ParseAddr(strings.TrimSpace(last))
+              if err != nil || visitor.Zone() != "" { return remoteAddr, true }
+              visitor = visitor.Unmap()
+              if !visitor.IsGlobalUnicast() || visitor.IsPrivate() { return remoteAddr, true }
+              // Never turn a known CloudFront origin-facing peer into a viewer.
+              for _, p := range cloudfrontOriginPrefixes {
+                  if p.Contains(visitor) { return remoteAddr, true }
+              }
+              return &net.TCPAddr{IP: visitor.AsSlice(), Port: 0}, true
+          }
+          ''')
+          p = base / 'headers.go'
+          s = p.read_text()
+          old = 'return applyCloudflareVisitorIP(header, remoteAddr)'
+          assert s.count(old) == 1
+          s = s.replace(old, '''if addr, matched := applyCloudfrontVisitorIP(header, remoteAddr); matched {
+                          return addr
+                      }
+                      return applyCloudflareVisitorIP(header, remoteAddr)''')
+          p.write_text(s)
+          (base / 'vdt_cloudfront_test.go').write_text('''package http
+
+          import (
+              "net/http"
+              stdnet "net"
+              "testing"
+          )
+
+          func TestVDTCloudfrontVisitorIP(t *testing.T) {
+              var peer4, peer6 string
+              for _, p := range cloudfrontOriginPrefixes {
+                  if p.Addr().Is4() && peer4 == "" { peer4 = p.Addr().String() }
+                  if p.Addr().Is6() && peer6 == "" { peer6 = p.Addr().String() }
+              }
+              if peer4 == "" || peer6 == "" { t.Fatal("missing AWS origin ranges") }
+              for _, tc := range []struct {
+                  name, peer string
+                  xff []string
+                  cf, want string
+                  port int
+              }{
+                  {"viewer", peer4, []string{"8.8.8.8"}, "", "8.8.8.8", 0},
+                  {"spoofed-prefix", peer4, []string{"1.1.1.1, 8.8.8.8"}, "9.9.9.9", "8.8.8.8", 0},
+                  {"multiple-lines", peer4, []string{"1.1.1.1", "8.8.8.8"}, "", "8.8.8.8", 0},
+                  {"ipv6", peer6, []string{"2001:4860::8888"}, "", "2001:4860::8888", 0},
+                  {"mapped-ipv4", peer4, []string{"::ffff:8.8.8.8"}, "", "8.8.8.8", 0},
+                  {"direct-spoof", "9.9.9.9", []string{"8.8.8.8"}, "8.8.8.8", "9.9.9.9", 12345},
+                  {"missing", peer4, nil, "", peer4, 12345},
+                  {"invalid-tail", peer4, []string{"8.8.8.8, invalid"}, "", peer4, 12345},
+                  {"private-tail", peer4, []string{"10.0.0.1"}, "", peer4, 12345},
+                  {"cdn-tail", peer4, []string{"8.8.8.8, " + peer4}, "", peer4, 12345},
+                  {"cloudflare-unchanged", "172.68.211.168", []string{"1.1.1.1"}, "8.8.8.8", "8.8.8.8", 0},
+              } {
+                  t.Run(tc.name, func(t *testing.T) {
+                      h := make(http.Header)
+                      for _, v := range tc.xff { h.Add("X-Forwarded-For", v) }
+                      if tc.cf != "" { h.Set("CF-Connecting-IP", tc.cf) }
+                      addr := &stdnet.TCPAddr{IP: stdnet.ParseIP(tc.peer), Port: 12345}
+                      got := ApplyTrustedXForwardedFor(h, []string{"CF-Connecting-IP"}, addr)
+                      want := (&stdnet.TCPAddr{IP: stdnet.ParseIP(tc.want), Port: tc.port}).String()
+                      if got.String() != want { t.Fatalf("got %v, want %s", got, want) }
+                  })
+              }
+          }
+          ''')
+          PY
+          gofmt -w ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudfront*.go
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new, count=1):
+              p=Path(path)
+              s=p.read_text()
+              assert s.count(old)==count,(path,old,s.count(old))
+              p.write_text(s.replace(old,new))
+          change('common/limiter/limiter.go', 'type InboundInfo struct {', 'type InboundInfo struct {\n\tVDTSeen vdtSeen')
+          change('api/newV2board/model.go', 'type user struct {', 'type user struct {\n\tPanelDeviceLimit int `json:"device_limit"`')
+          change('api/apimodel.go', 'DeviceLimit int\n}', 'DeviceLimit int\n\tPanelDeviceLimit int\n}')
+          change('api/newV2board/v2board.go', 'u.DeviceLimit = c.DeviceLimit // todo waiting v2board send configuration', 'u.DeviceLimit = c.DeviceLimit // preserve existing limiter\n\t\tu.PanelDeviceLimit = users[i].PanelDeviceLimit')
+          change('app/mydispatcher/default.go', '\t}\n\n\treturn inboundLink, outboundLink, nil', '\t\tif touch := d.Limiter.VDTActivity(sessionInbound.Tag, user.Email, sessionInbound.Source.Address.IP().String(), int(sessionInbound.Source.Port)); touch != nil {\n\t\t\tinboundLink.Writer = &vdtActivityWriter{writer: inboundLink.Writer, touch: touch}\n\t\t\toutboundLink.Writer = &vdtActivityWriter{writer: outboundLink.Writer, touch: touch}\n\t\t}\n\t}\n\n\treturn inboundLink, outboundLink, nil')
+          change('service/controller/controller.go', '"fmt"', '"fmt"\n\t"os"')
+          change('service/controller/controller.go', '\t// Report Illegal user', '''    // VDT direct telemetry: no effect on existing online or traffic counters.
+              if os.Getenv("VDT_DIRECT_REPORT") == "1" {
+                  if r, ok := c.apiClient.(interface { ReportVDTOnlineUsers(map[int]map[string]int64, bool) error }); ok {
+                      snapshot, partial := c.dispatcher.Limiter.VDTOnlineSnapshot(c.Tag)
+                      if err := r.ReportVDTOnlineUsers(snapshot, partial); err != nil { c.logger.Print(err) } else { c.logger.Printf("VDT direct report: %d users, partial=%t (shadow)", len(snapshot), partial) }
+                  }
+              }
+          \t// Report Illegal user''')
+          Path('common/limiter/vdt_direct.go').write_text("package limiter\n\nimport (\n \"net/netip\"\n \"os\"\n \"sync\"\n \"sync/atomic\"\n \"time\"\n httpcore \"github.com/xtls/xray-core/common/protocol/http\"\n)\n\nconst vdtTTL = 90*time.Second\nconst vdtMax = 50000\ntype vdtKey struct { uid int; ip string }\ntype vdtSeen struct { mu sync.Mutex; entries map[vdtKey]time.Time; partial bool }\nfunc (s *vdtSeen) touch(key vdtKey, now time.Time) {\n s.mu.Lock(); defer s.mu.Unlock()\n if s.entries==nil {s.entries=make(map[vdtKey]time.Time)}\n if _,ok:=s.entries[key]; !ok && len(s.entries)>=vdtMax {s.partial=true;return}\n s.entries[key]=now\n}\nfunc (s *vdtSeen) snapshot(now time.Time) (map[int]map[string]int64,bool) {\n s.mu.Lock();defer s.mu.Unlock()\n out:=make(map[int]map[string]int64)\n for k,t:=range s.entries {\n  age:=now.Sub(t)\n  if age>=vdtTTL {delete(s.entries,k);continue}\n  if age<0 {age=0}\n  if out[k.uid]==nil {out[k.uid]=make(map[string]int64)}\n  out[k.uid][k.ip]=int64(age/time.Second)\n }\n partial:=s.partial;s.partial=false\n return out,partial\n}\nfunc vdtIP(raw string, port int, allowDirect bool)(string,bool){\n a,err:=netip.ParseAddr(raw);if err!=nil||a.Zone()!=\"\" {return \"\",false};a=a.Unmap()\n if !a.IsGlobalUnicast()||a.IsPrivate()||a.IsLoopback()||a.IsLinkLocalUnicast()||httpcore.VDTIsCDNAddress(a) {return \"\",false}\n // A zero port is V7's sentinel for a verified HTTP CDN visitor.\n // Ordinary peer addresses are opt-in only, for independently verified direct nodes.\n if port!=0 && !allowDirect {return \"\",false}\n return a.String(),true\n}\nvar vdtEnabled=os.Getenv(\"VDT_DIRECT_REPORT\")==\"1\"\nvar vdtAllowDirect=os.Getenv(\"VDT_DIRECT_PEER\")==\"1\"\n\nfunc (l *Limiter) VDTActivity(tag,email,raw string,port int) func(){\n if !vdtEnabled{return nil}\n ip,ok:=vdtIP(raw,port,vdtAllowDirect);if !ok{return nil}\n v,ok:=l.InboundInfo.Load(tag);if !ok{return nil};in:=v.(*InboundInfo)\n u,ok:=in.UserInfo.Load(email);if !ok{return nil};uid:=u.(UserInfo).UID;if uid<=0{return nil}\n key:=vdtKey{uid,ip}\n var last atomic.Int64\n return func(){\n  now:=time.Now();n:=now.Unix();old:=last.Load()\n  if n-old<20||!last.CompareAndSwap(old,n){return}\n  in.VDTSeen.touch(key,now)\n }\n}\nfunc (l *Limiter) VDTOnlineSnapshot(tag string)(map[int]map[string]int64,bool){\n if v,ok:=l.InboundInfo.Load(tag);ok {return v.(*InboundInfo).VDTSeen.snapshot(time.Now())}\n return map[int]map[string]int64{},true\n}\n")
+          Path('common/limiter/vdt_direct_test.go').write_text("package limiter\nimport(\"testing\";\"time\")\nfunc TestVDTDirectSnapshot(t *testing.T){\n var s vdtSeen;now:=time.Now()\n s.touch(vdtKey{1,\"8.8.8.8\"},now.Add(-95*time.Second))\n s.touch(vdtKey{1,\"9.9.9.9\"},now.Add(-5*time.Second))\n s.touch(vdtKey{1,\"9.9.9.9\"},now.Add(-2*time.Second))\n s.touch(vdtKey{2,\"9.9.9.9\"},now)\n r,p:=s.snapshot(now)\n if p||len(r)!=2||len(r[1])!=1||r[1][\"9.9.9.9\"]!=2||len(r[2])!=1 {t.Fatalf(\"unexpected snapshot: %v %v\",r,p)}\n}\nfunc TestVDTDirectIP(t *testing.T){\n for _,tc:=range []struct{ip string;port int; direct,ok bool}{\n {\"8.8.8.8\",0,false,true},{\"8.8.8.8\",12345,false,false},{\"8.8.8.8\",12345,true,true},\n {\"172.68.211.168\",0,true,false},{\"10.0.0.1\",0,true,false},{\"::ffff:8.8.8.8\",0,false,true},{\"2001:4860::8888\",0,false,true},\n }{_,ok:=vdtIP(tc.ip,tc.port,tc.direct);if ok!=tc.ok{t.Fatalf(\"source %s: %v\",tc.ip,ok)}}\n}\n")
+          Path('app/mydispatcher/vdt_activity.go').write_text("package mydispatcher\n\nimport (\n \"github.com/xtls/xray-core/common\"\n \"github.com/xtls/xray-core/common/buf\"\n)\n\ntype vdtActivityWriter struct {\n writer buf.Writer\n touch func()\n}\nfunc (w *vdtActivityWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {\n n:=mb.Len()\n err:=w.writer.WriteMultiBuffer(mb)\n if err==nil&&n>0 {w.touch()}\n return err\n}\nfunc (w *vdtActivityWriter) Close() error {return common.Close(w.writer)}\nfunc (w *vdtActivityWriter) Interrupt(){common.Interrupt(w.writer)}\n")
+          Path('api/newV2board/vdt_direct.go').write_text("package newV2board\n\nimport (\n \"bytes\"\n \"encoding/json\"\n \"fmt\"\n \"io\"\n \"net/http\"\n \"net/url\"\n \"os\"\n \"strconv\"\n \"strings\"\n \"time\"\n)\n\nvar vdtReportClient=&http.Client{\n Timeout:5*time.Second,\n CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse},\n}\nfunc(c *APIClient) ReportVDTOnlineUsers(users map[int]map[string]int64,partial bool)error{\n if os.Getenv(\"VDT_DIRECT_REPORT\")!=\"1\"{return nil}\n u,err:=url.Parse(strings.TrimRight(c.APIHost,\"/\")+\"/api/v1/server/UniProxy/vdtAlive\")\n if err!=nil||u.Scheme!=\"https\"||u.Host==\"\"||u.User!=nil{return fmt.Errorf(\"VDT direct report requires HTTPS panel\")}\n typ:=strings.ToLower(c.NodeType);if c.NodeType==\"V2ray\"&&c.EnableVless{typ=\"vless\"}\n q:=u.Query();q.Set(\"node_id\",strconv.Itoa(c.NodeID));q.Set(\"node_type\",typ);q.Set(\"token\",c.Key);u.RawQuery=q.Encode()\n body,err:=json.Marshal(struct{Users map[int]map[string]int64 `json:\"users\"`;Partial bool `json:\"partial\"`}{users,partial})\n if err!=nil||len(body)>4*1024*1024{return fmt.Errorf(\"VDT direct report payload invalid or too large\")}\n req,err:=http.NewRequest(http.MethodPost,u.String(),bytes.NewReader(body))\n if err!=nil{return fmt.Errorf(\"VDT direct report request invalid\")}\n req.Header.Set(\"Content-Type\",\"application/json\");req.Header.Set(\"Accept\",\"application/json\")\n req.Header.Set(\"User-Agent\",\"VDT-XrayR-Direct/8\")\n resp,err:=vdtReportClient.Do(req);if err!=nil{return fmt.Errorf(\"VDT direct report transport failure\")};defer resp.Body.Close()\n if resp.StatusCode!=200{return fmt.Errorf(\"VDT direct report HTTP %d\",resp.StatusCode)}\n var ack struct{VDTShadow bool `json:\"vdt_shadow\"`}\n if err=json.NewDecoder(io.LimitReader(resp.Body,4096)).Decode(&ack);err!=nil||!ack.VDTShadow{return fmt.Errorf(\"VDT direct report endpoint not acknowledged\")}\n return nil\n}\n")
+          Path('../core/common/protocol/http/vdt_cdn_address.go').write_text("package http\nimport \"net/netip\"\nfunc VDTIsCDNAddress(a netip.Addr)bool{\n a=a.Unmap()\n for _,p:=range cloudflarePrefixes {if p.Contains(a){return true}}\n for _,p:=range cloudfrontOriginPrefixes {if p.Contains(a){return true}}\n return false\n}\n")
+          PY
+          gofmt -w common/limiter/vdt_direct*.go common/limiter/limiter.go app/mydispatcher/vdt_activity.go app/mydispatcher/default.go api/newV2board/vdt_direct.go api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/controller.go ../core/common/protocol/http/vdt_cdn_address.go
+          go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
+          go mod tidy
+          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP$' -count=1
+          go test ./common/limiter -run '^TestVDTDirect' -count=1
+      - name: Compile Linux amd64 and verify
+        shell: bash
+        working-directory: xrayr
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o ../dist/XrayR-linux-amd64 .
+          cd ../dist
+          ./XrayR-linux-amd64 version | tee version.txt
+          grep -Fq '0.9.6' version.txt
+          go version -m XrayR-linux-amd64 | tee build-info.txt
+          grep -Fq 'github.com/xtls/xray-core' build-info.txt
+          sha256sum XrayR-linux-amd64 > SHA256SUMS
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8-direct-ip-shadow-v7-base' > manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XrayR-v8-direct-linux-amd64
+          path: dist/
+      - name: Publish experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="xrayr-v8-direct-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental direct API shadow telemetry only; no new enforcement. CDN and activity snapshot tests; live VPN requires separate validation."
