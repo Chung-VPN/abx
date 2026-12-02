@@ -555,7 +555,7 @@ jobs:
           if '"sync/atomic"' not in s: s=s.replace('import (','import (\n"sync/atomic"',1)
           p.write_text(s)
           change('common/limiter/limiter.go','type InboundInfo struct {','type InboundInfo struct {\n\tVDTSourceSeen vdtSeen')
-          change('service/controller/controller.go','c.dispatcher.Limiter.VDTSmartSync(c.Tag,','c.dispatcher.Limiter.VDTSourceSync(c.Tag,c.clientInfo.NodeType,c.clientInfo.NodeID,c.nodeInfo.Host,c.nodeInfo.TransportProtocol,c.config.EnableProxyProtocol||c.nodeInfo.AcceptProxyProtocol)\n\tc.dispatcher.Limiter.VDTSmartSync(c.Tag,',2)
+          change('service/controller/controller.go','c.dispatcher.Limiter.VDTSmartSync(c.Tag,','c.dispatcher.Limiter.VDTSourceSync(c.Tag,func() string { if c.nodeInfo.EnableVless { return "vless" }; if c.clientInfo.NodeType == "V2ray" { return "vmess" }; return c.clientInfo.NodeType }(),c.clientInfo.NodeID,c.nodeInfo.Host,c.nodeInfo.TransportProtocol,c.config.EnableProxyProtocol||c.nodeInfo.AcceptProxyProtocol)\n\tc.dispatcher.Limiter.VDTSmartSync(c.Tag,',2)
           p=Path('common/limiter/vdt_direct.go');s=p.read_text()
           old='ip, ok := vdtIP(raw, port, vdtAllowDirect)'
           assert s.count(old)==1
@@ -597,51 +597,7 @@ jobs:
           gofmt -w ../core/common/protocol/http/vdt_cloudflare_pseudo_test.go
           go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
           go mod tidy
-          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP(Pseudo)? -count=1
-          go test ./common/limiter -run '^TestVDTDirect' -count=1
-          go test github.com/xtls/xray-core/app/dispatcher -run '^Test(VDTOfficialActivity|StatsWriter)$' -count=1
-          go test ./common/limiter -run '^TestVDTSmartLocal' -count=1
-      - name: Test atomic global policy on real Redis
-        shell: bash
-        working-directory: xrayr
-        run: |
-          set -euo pipefail
-          if ! command -v redis-server >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y redis-server
-          fi
-          redis-server --bind 127.0.0.1 --port 16399 --save "" --appendonly no --daemonize yes --pidfile /tmp/vdt-ci-redis.pid
-          trap 'redis-cli -p 16399 shutdown nosave || true' EXIT
-          redis-cli -p 16399 ping
-          VDT_TEST_REDIS=127.0.0.1:16399 go test ./common/limiter -run '^TestVDT(Global|Scale|Auto|Full)' -count=1 -v
-      - name: Compile Linux amd64 and verify
-        shell: bash
-        working-directory: xrayr
-        run: |
-          set -euo pipefail
-          mkdir -p ../dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o ../dist/XrayR-linux-amd64 .
-          cd ../dist
-          ./XrayR-linux-amd64 version | tee version.txt
-          grep -Fq '0.9.6' version.txt
-          go version -m XrayR-linux-amd64 | tee build-info.txt
-          grep -Fq 'github.com/xtls/xray-core' build-info.txt
-          sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8.7-source-policy' > manifest.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: XrayR-v87-full-linux-amd64
-          path: dist/
-      - name: Publish verified experimental V8.7 release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="xrayr-v8.7-full-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Dynamic membership, signed hub control, default monitor, bounded short-lived enforcement. Experimental rollout; no web or Journal changes."
- -count=1
+          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP(Pseudo)?$' -count=1
           go test ./common/limiter -run '^TestVDTDirect' -count=1
           go test github.com/xtls/xray-core/app/dispatcher -run '^Test(VDTOfficialActivity|StatsWriter)$' -count=1
           go test ./common/limiter -run '^TestVDTSmartLocal' -count=1
