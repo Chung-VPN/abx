@@ -1,544 +1,424 @@
-name: Build XrayR V8.3 Global Redis pilot
+name: V8.4 Redis policy and scale lab (no deployment)
 on:
   workflow_dispatch:
   push:
-    branches: [v8.3-global-redis-pilot]
+    branches: [v8.4-scale-lab]
     paths: ['.github/workflows/build-xrayr-v8-direct.yml']
 permissions:
-  contents: write
-concurrency:
-  group: xrayr-v83-global-redis
-  cancel-in-progress: false
+  contents: read
 jobs:
-  build:
+  isolated-redis:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 12
     steps:
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.x'
-          cache: false
-      - name: Fetch pinned upstream source
+      - name: Create exact V8.3 baseline and V8.4 policy prototype
         shell: bash
         run: |
           set -euo pipefail
-          git init xrayr
-          git -C xrayr fetch --depth=1 https://github.com/XrayR-project/XrayR.git bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a
-          git -C xrayr checkout --detach FETCH_HEAD
-          git init core
-          git -C core fetch --depth=1 https://github.com/XTLS/Xray-core.git 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
-          git -C core checkout --detach FETCH_HEAD
-          test "$(git -C xrayr rev-parse HEAD)" = bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a
-          test "$(git -C core rev-parse HEAD)" = 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
-      - name: Apply QUIC sniff workaround and pin core
+          cat > baseline.lua <<'VDT_BASE'
+          redis.replicate_commands()
+          local now = tonumber(redis.call('TIME')[1])
+          local function decode(s)
+            if not s then return nil end
+            local ok,x=pcall(cjson.decode,s)
+            if not ok or type(x)~='table' then return nil end
+            return x
+          end
+          local function empty()
+            return {active={},blocks={},since={},strikes=0,lastStrike=0,lastEval=0,version='',mode=''}
+          end
+          local raw=redis.call('GET',KEYS[1])
+          local st=decode(raw)
+          if raw and not st then
+            return cjson.encode({healthy=false,reason='invalid-state',blocked={},observed=0,confirmed=0,candidates=0,strikes=0,version=''})
+          end
+          st=st or empty()
+          local function save()
+            redis.call('SET',KEYS[1],cjson.encode(st),'EX',86400)
+          end
+          local function unhealthy(reason)
+            st.since={};st.active={};st.lastEval=0
+            save()
+            return cjson.encode({healthy=false,reason=reason,blocked={},observed=0,confirmed=0,candidates=0,strikes=st.strikes,version=st.version})
+          end
+          local slot=tonumber(ARGV[1])
+          local mine=decode(ARGV[2])
+          if not slot or slot<2 or slot>#KEYS or slot~=math.floor(slot) or #KEYS<3 or #KEYS>17 or not mine then
+            return unhealthy('invalid-snapshot')
+          end
+          mine.at=now
+          redis.call('SET',KEYS[slot],cjson.encode(mine),'EX',20)
+          local version,lim,mode=nil,nil,nil
+          local latest={}
+          local total=0
+          for i=2,#KEYS do
+            local row=decode(redis.call('GET',KEYS[i]))
+            if not row or type(row.at)~='number' or now-row.at<0 or now-row.at>=20 then return unhealthy('missing-peer') end
+            if row.valid~=true or type(row.version)~='string' or #row.version~=64 or type(row.limit)~='number' or row.limit<1 or row.limit>10000 or row.limit~=math.floor(row.limit) or (row.mode~='global-monitor' and row.mode~='global-enforce') or type(row.ips)~='table' then return unhealthy('incomplete-peer') end
+            if version and (version~=row.version or lim~=row.limit or mode~=row.mode) then return unhealthy('limit-or-mode-mismatch') end
+            version,lim,mode=row.version,row.limit,row.mode
+            local count=0
+            for ip,age in pairs(row.ips) do
+              count=count+1
+              if count>2048 or type(ip)~='string' or #ip>45 or type(age)~='number' or age<0 or age>=90 then return unhealthy('snapshot-bound') end
+              local seen=row.at-age
+              if now-seen<90 and (not latest[ip] or latest[ip]<seen) then
+                if not latest[ip] then total=total+1 end
+                latest[ip]=seen
+              end
+            end
+            if total>4096 then return unhealthy('aggregate-bound') end
+          end
+          if st.version~=version or st.mode~=mode then
+            st=empty();st.version=version;st.mode=mode
+          end
+          if st.lastEval>now or (st.lastEval>0 and now-st.lastEval>=20) then
+            st.since={};st.active={}
+          end
+          st.lastEval=now
+          if st.lastStrike>now or now-st.lastStrike>=86400 then st.strikes=0;st.lastStrike=0 end
+          for ip,untilAt in pairs(st.blocks) do
+            if untilAt<=now then st.blocks[ip]=nil end
+          end
+          local next={}
+          for ip,a in pairs(st.active) do
+            if not st.blocks[ip] and now-a.last<90 and now-a.last>=0 then next[ip]=a end
+          end
+          for ip,seen in pairs(latest) do
+            if not st.blocks[ip] then
+              local prev=next[ip]
+              if not prev then next[ip]={first=seen,last=seen}
+              elseif seen>prev.last then
+                if seen-prev.last>=90 then next[ip]={first=seen,last=seen}
+                else prev.last=seen end
+              end
+            end
+          end
+          local n=0
+          local confirmed={}
+          for ip,a in pairs(next) do
+            n=n+1
+            if n>4096 then return unhealthy('history-bound') end
+            -- An idle cache entry alone cannot trigger a new block. Require repeated
+            -- observations over >=60s and activity in the last 40s for every counted candidate.
+            if now-a.last<=40 and a.last-a.first>=60 then
+              confirmed[#confirmed+1]={ip=ip,first=a.first,last=a.last}
+            end
+          end
+          st.active=next
+          local thresholds={lim+2,lim+3,lim+4}
+          local delays={300,180,120}
+          local eligible=false
+          for i=1,3 do
+            local key=tostring(i)
+            if n>=thresholds[i] then
+              if not st.since[key] then st.since[key]=now end
+              if #confirmed>=thresholds[i] and now-st.since[key]>=delays[i] then eligible=true end
+            else st.since[key]=nil end
+          end
+          local candidates=0
+          if eligible then
+            table.sort(confirmed,function(a,b)
+              if a.first~=b.first then return a.first<b.first end
+              if a.last~=b.last then return a.last<b.last end
+              return a.ip<b.ip
+            end)
+            candidates=#confirmed-lim-1
+            if candidates>0 and mode=='global-enforce' then
+              local duration=300
+              if st.strikes>0 then duration=900 end
+              st.strikes=math.min(st.strikes+1,1000000);st.lastStrike=now
+              for i=1,candidates do
+                local ip=confirmed[i].ip
+                st.blocks[ip]=now+duration;st.active[ip]=nil
+              end
+              -- Each new excess episode must earn its own grace period.
+              st.since={}
+            end
+          end
+          local blocked={}
+          if mode=='global-enforce' then
+            for ip,untilAt in pairs(st.blocks) do blocked[ip]=untilAt-now end
+          end
+          save()
+          return cjson.encode({healthy=true,reason='ok',version=version,observed=n,confirmed=#confirmed,candidates=candidates,strikes=st.strikes,blocked=blocked})
+          VDT_BASE
+          cat > candidate.lua <<'VDT_CANDIDATE'
+          redis.replicate_commands()
+          local now = tonumber(redis.call('TIME')[1])
+          local function decode(s)
+            if not s then return nil end
+            local ok,x=pcall(cjson.decode,s)
+            if not ok or type(x)~='table' then return nil end
+            return x
+          end
+          local function empty()
+            return {active={},blocks={},since={},strikes=0,lastStrike=0,lastEval=0,version='',mode=''}
+          end
+          local raw=redis.call('GET',KEYS[1])
+          local st=decode(raw)
+          if raw and not st then
+            return cjson.encode({healthy=false,reason='invalid-state',blocked={},observed=0,confirmed=0,candidates=0,strikes=0,version=''})
+          end
+          st=st or empty()
+          local function save()
+            redis.call('SET',KEYS[1],cjson.encode(st),'EX',86400)
+          end
+          local function unhealthy(reason)
+            st.since={};st.active={};st.lastEval=0
+            save()
+            return cjson.encode({healthy=false,reason=reason,blocked={},observed=0,confirmed=0,candidates=0,strikes=st.strikes,version=st.version})
+          end
+          local slot=tonumber(ARGV[1])
+          local mine=decode(ARGV[2])
+          if not slot or slot<2 or slot>#KEYS or slot~=math.floor(slot) or #KEYS<3 or #KEYS>17 or not mine then
+            return unhealthy('invalid-snapshot')
+          end
+          mine.at=now
+          redis.call('SET',KEYS[slot],cjson.encode(mine),'EX',20)
+          local version,lim,mode=nil,nil,nil
+          local latest={}
+          local total=0
+          for i=2,#KEYS do
+            local row=decode(redis.call('GET',KEYS[i]))
+            if not row or type(row.at)~='number' or now-row.at<0 or now-row.at>=20 then return unhealthy('missing-peer') end
+            if row.valid~=true or (row.mode~='global-monitor' and row.mode~='global-enforce') or type(row.ips)~='table' then return unhealthy('incomplete-peer') end
+            if mode and mode~=row.mode then return unhealthy('limit-or-mode-mismatch') end
+            mode=row.mode
+            if row.entitled==false then
+              if next(row.ips)~=nil then return unhealthy('unexpected-ips-on-excluded-peer') end
+            else
+              if row.entitled~=true or type(row.version)~='string' or #row.version~=64 or type(row.limit)~='number' or row.limit<1 or row.limit>10000 or row.limit~=math.floor(row.limit) then return unhealthy('incomplete-peer') end
+              if version and (version~=row.version or lim~=row.limit) then return unhealthy('limit-or-mode-mismatch') end
+              version,lim=row.version,row.limit
+            end
+            local count=0
+            for ip,age in pairs(row.ips) do
+              count=count+1
+              if count>2048 or type(ip)~='string' or #ip>45 or type(age)~='number' or age<0 or age>=90 then return unhealthy('snapshot-bound') end
+              local seen=row.at-age
+              if now-seen<90 and (not latest[ip] or latest[ip]<seen) then
+                if not latest[ip] then total=total+1 end
+                latest[ip]=seen
+              end
+            end
+            if total>4096 then return unhealthy('aggregate-bound') end
+          end
+          if not version then return unhealthy('no-entitled-peer') end
+          if st.version~=version or st.mode~=mode then
+            st=empty();st.version=version;st.mode=mode
+          end
+          if st.lastEval>now or (st.lastEval>0 and now-st.lastEval>=20) then
+            st.since={};st.active={}
+          end
+          st.lastEval=now
+          if st.lastStrike>now or now-st.lastStrike>=86400 then st.strikes=0;st.lastStrike=0 end
+          for ip,untilAt in pairs(st.blocks) do
+            if untilAt<=now then st.blocks[ip]=nil end
+          end
+          local next={}
+          for ip,a in pairs(st.active) do
+            if not st.blocks[ip] and now-a.last<90 and now-a.last>=0 then next[ip]=a end
+          end
+          for ip,seen in pairs(latest) do
+            if not st.blocks[ip] then
+              local prev=next[ip]
+              if not prev then next[ip]={first=seen,last=seen}
+              elseif seen>prev.last then
+                if seen-prev.last>=90 then next[ip]={first=seen,last=seen}
+                else prev.last=seen end
+              end
+            end
+          end
+          local n=0
+          local confirmed={}
+          for ip,a in pairs(next) do
+            n=n+1
+            if n>4096 then return unhealthy('history-bound') end
+            -- An idle cache entry alone cannot trigger a new block. Require repeated
+            -- observations over >=60s and activity in the last 40s for every counted candidate.
+            if now-a.last<=40 and a.last-a.first>=60 then
+              confirmed[#confirmed+1]={ip=ip,first=a.first,last=a.last}
+            end
+          end
+          st.active=next
+          local thresholds={lim+2,lim+3,lim+4}
+          local delays={300,180,120}
+          local eligible=false
+          for i=1,3 do
+            local key=tostring(i)
+            if #confirmed>=thresholds[i] then
+              if not st.since[key] then st.since[key]=now end
+              if #confirmed>=thresholds[i] and now-st.since[key]>=delays[i] then eligible=true end
+            else st.since[key]=nil end
+          end
+          local candidates=0
+          if eligible then
+            table.sort(confirmed,function(a,b)
+              if a.first~=b.first then return a.first<b.first end
+              if a.last~=b.last then return a.last<b.last end
+              return a.ip<b.ip
+            end)
+            candidates=#confirmed-lim-1
+            if candidates>0 and mode=='global-enforce' then
+              local duration=300
+              if st.strikes>0 then duration=900 end
+              st.strikes=math.min(st.strikes+1,1000000);st.lastStrike=now
+              for i=1,candidates do
+                local ip=confirmed[i].ip
+                st.blocks[ip]=now+duration;st.active[ip]=nil
+              end
+              -- Each new excess episode must earn its own grace period.
+              st.since={}
+            end
+          end
+          local blocked={}
+          if mode=='global-enforce' then
+            for ip,untilAt in pairs(st.blocks) do blocked[ip]=untilAt-now end
+          end
+          save()
+          return cjson.encode({healthy=true,reason='ok',version=version,observed=n,confirmed=#confirmed,candidates=candidates,strikes=st.strikes,blocked=blocked})
+          VDT_CANDIDATE
+          cat > scale.py <<'VDT_PY'
+          import json, socket, time, statistics, hashlib, sys
+          from pathlib import Path
+          
+          class Redis:
+              def __init__(self):
+                  self.s=socket.create_connection(("127.0.0.1",16399),timeout=30)
+                  self.f=self.s.makefile("rb")
+              def wire(self,args):
+                  xs=[str(x).encode() if not isinstance(x,bytes) else x for x in args]
+                  return b"*"+str(len(xs)).encode()+b"\r\n"+b"".join(b"$"+str(len(x)).encode()+b"\r\n"+x+b"\r\n" for x in xs)
+              def read(self):
+                  h=self.f.readline()
+                  if not h: raise RuntimeError("empty redis reply")
+                  typ,v=h[:1],h[1:-2]
+                  if typ==b"-": raise RuntimeError(v.decode())
+                  if typ==b"+": return v
+                  if typ==b":": return int(v)
+                  if typ==b"$":
+                      n=int(v)
+                      if n<0:return None
+                      b=self.f.read(n);self.f.read(2);return b
+                  if typ==b"*":return [self.read() for _ in range(int(v))]
+                  raise RuntimeError("bad RESP")
+              def cmd(self,*args):
+                  self.s.sendall(self.wire(args));return self.read()
+              def pipeline(self,commands):
+                  wire=b"".join(self.wire(c) for c in commands)
+                  self.s.sendall(wire)
+                  return [self.read() for _ in commands],len(wire)
+          
+          r=Redis()
+          # A separate, disposable CI Redis instance. No production access or data.
+          assert r.cmd("PING")==b"PONG"
+          base=Path("baseline.lua").read_text()
+          new=Path("candidate.lua").read_text()
+          needle="local now = tonumber(redis.call('TIME')[1])"
+          assert base.count(needle)==1 and new.count(needle)==1
+          def fake_clock(s):return s.replace(needle,"local now = tonumber(ARGV[3])")
+          sha=r.cmd("SCRIPT","LOAD",fake_clock(new)).decode()
+          version="a"*64
+          def row(ips=None,entitled=True,valid=True,ver=version,limit=1,mode="global-enforce"):
+              return json.dumps(dict(ips=ips or {},entitled=entitled,valid=valid,version=ver if entitled else "",limit=limit if entitled else 0,mode=mode),separators=(",",":"))
+          def evalrow(keys,slot,now,data):
+              return json.loads(r.cmd("EVALSHA",sha,len(keys),*keys,slot,data,now))
+          def keys(uid,peers=2):
+              return ["lab:v84:{%d}:state"%uid]+["lab:v84:{%d}:node:%d"%(uid,i) for i in range(peers)]
+          def check(cond,msg):
+              if not cond:raise AssertionError(msg)
+          k=keys(1)
+          r.cmd("DEL",*k)
+          t0=100000
+          for dt in range(0,361,5):
+              a=row({"8.8.8.8":0,"9.9.9.9":0,"1.1.1.1":0})
+              b=row({},entitled=False)
+              evalrow(k,2,t0+dt,a)
+              z=evalrow(k,3,t0+dt,b)
+              check(z["healthy"],("explicit exclusion",dt,z))
+              if dt<360:check(not z["blocked"],("blocked too early",dt,z))
+              else:check(len(z["blocked"])==1 and z["strikes"]==1,("block after confirmed 5m",z))
+          # A stale/incomplete peer is distinct from a valid explicit exclusion.
+          z=evalrow(k,2,t0+385,row({"8.8.8.8":0}))
+          check(not z["healthy"] and z["reason"]=="missing-peer",z)
+          z=evalrow(k,3,t0+385,row({},entitled=False,valid=False))
+          check(not z["healthy"] and z["reason"]=="incomplete-peer",z)
+          z=evalrow(k,3,t0+385,row({},entitled=False))
+          check(z["healthy"] and len(z["blocked"])==1,z)
+          z=evalrow(k,3,t0+390,row({"4.2.2.2":0},ver="b"*64))
+          check(not z["healthy"] and z["reason"]=="limit-or-mode-mismatch",z)
+          k=keys(2)
+          for dt in range(0,601,5):
+              # Two real active IPs; third remains in TTL, but never has repeat activity.
+              ip="198.18.%d.%d"%((dt//70)//250,(dt//70)%250+1)
+              a=row({"8.8.8.8":0,"9.9.9.9":0,ip:dt%70})
+              evalrow(k,2,t0+dt,a)
+              z=evalrow(k,3,t0+dt,row({},entitled=False))
+              check(not z["blocked"] and z["confirmed"]<=2,("stale candidate",dt,z))
+          k=keys(3)
+          for dt in range(0,361,5):
+              evalrow(k,2,t0+dt,row({"8.8.8.8":0,"9.9.9.9":0},mode="global-monitor"))
+              z=evalrow(k,3,t0+dt,row({"8.8.8.8":0,"1.1.1.1":0},mode="global-monitor"))
+              check(z["observed"]==3 and not z["blocked"],("dedup / monitor",z))
+          print("POLICY TESTS PASS: excluded peer, absent peer, invalid peer, version mismatch, stale IP, confirmed grace, dedup, monitor")
+          
+          def bench(users,peers,source,method):
+              r.cmd("FLUSHDB","SYNC")
+              script=fake_clock(source)
+              digest=r.cmd("SCRIPT","LOAD",script).decode()
+              elapsed=[];bytes_sent=0;ops=0
+              started=time.perf_counter()
+              for peer in range(peers):
+                  for lo in range(0,users,128):
+                      cmds=[]
+                      for uid in range(lo,min(lo+128,users)):
+                          k=keys(1000+uid,peers)
+                          # Two IPs shared by all nodes for the same synthetic account;
+                          # every user has a different key, no real IP data is collected.
+                          data=row({"198.18.0.1":0,"198.18.0.2":0} if peer==uid%peers else {},mode="global-monitor")
+                          cmds.append(("EVAL" if method=="eval" else "EVALSHA",script if method=="eval" else digest,len(k),*k,peer+2,data,t0))
+                      s=time.perf_counter()
+                      out,n=r.pipeline(cmds)
+                      elapsed.append((time.perf_counter()-s)*1000)
+                      bytes_sent+=n;ops+=len(out)
+                      for x in out:
+                          z=json.loads(x)
+                          check(not z["blocked"],z)
+                          if peer==peers-1:check(z["healthy"] and z["observed"]==2,("bench final",z))
+              duration=time.perf_counter()-started
+              info=r.cmd("INFO","memory").decode()
+              mem=int(next(x.split(":")[1] for x in info.splitlines() if x.startswith("used_memory:")))
+              p95=sorted(elapsed)[max(0,int(len(elapsed)*.95)-1)]
+              return dict(users=users,peers=peers,method=method,commands=ops,seconds=round(duration,3),batch_p95_ms=round(p95,2),wire_mib=round(bytes_sent/1048576,2),redis_used_mib=round(mem/1048576,2),redis_keys=r.cmd("DBSIZE"),projected_commands_per_second=round(ops/5,1))
+          results=[]
+          for users,peers in [(250,2),(1500,2),(1500,8),(5000,8)]:
+              for code,method in [(base,"eval"),(new,"evalsha")]:
+                  results.append(bench(users,peers,code,method))
+                  print(json.dumps(results[-1]),flush=True)
+          Path("scale-results.json").write_text(json.dumps(results,indent=2)+"\n")
+          print("These are synthetic local pipelined snapshots, not production or WAN latency. EVALSHA is a lab proposal, requires a new ACL and script preload/fallback in production.")
+          VDT_PY
+      - name: Run isolated Redis tests and load measurements
         shell: bash
-        working-directory: xrayr
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('app/mydispatcher/sniffer.go')
-          lines = p.read_text().splitlines(keepends=True)
-          for pattern in ['"github.com/xtls/xray-core/common/protocol/quic"', 'quic.SniffQUIC(']:
-              assert sum(pattern in x for x in lines) == 1, pattern
-              lines = [x for x in lines if pattern not in x]
-          p.write_text(''.join(lines))
-          PY
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('cmd/distro/all/all.go')
-          lines = p.read_text().splitlines(keepends=True)
-          for name in ('srtp', 'tls', 'utp', 'wechat', 'wireguard'):
-              pattern = '"github.com/xtls/xray-core/transport/internet/headers/' + name + '"'
-              assert sum(pattern in x for x in lines) == 1, pattern
-              lines = [x for x in lines if pattern not in x]
-          p.write_text(''.join(lines))
-          PY
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new, count):
-              p = Path(path)
-              s = p.read_text()
-              assert s.count(old) == count, (path, old, s.count(old))
-              p.write_text(s.replace(old, new))
-          change('app/mydispatcher/default.go', 'stats.GetOrRegisterCounter(d.stats, name)', 'd.stats.GetOrRegisterCounter(name)', 2)
-          change('app/mydispatcher/default.go', '\tfor _, d := range request.ExcludeForDomain {\n\t\tif strings.ToLower(domain) == d {\n\t\t\treturn false\n\t\t}\n\t}', '\tif domain == "" {\n\t\treturn false\n\t}\n\tif request.ExcludeForDomain != nil && request.ExcludeForDomain.MatchAny(strings.ToLower(domain)) {\n\t\treturn false\n\t}\n\tif request.ExcludeForIP != nil && destination.Address.Family().IsIP() && request.ExcludeForIP.Match(destination.Address.IP()) {\n\t\treturn false\n\t}', 1)
-          change('app/mydispatcher/fakednssniffer.go', '").AtError()', '")', 1)
-          change('service/controller/control.go', 'stats.GetOrRegisterCounter(c.stm, ', 'c.stm.GetOrRegisterCounter(', 2)
-          change('service/controller/userbuilder.go', '").AtWarning()', '")', 2)
-          PY
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new):
-              p = Path(path)
-              s = p.read_text()
-              assert s.count(old) == 1, (path, old, s.count(old))
-              p.write_text(s.replace(old, new))
-          change('service/controller/inboundbuilder.go', 'DestOverride: &conf.StringList{"http", "tls", "quic", "fakedns"},', 'DestOverride: conf.StringList{"http", "tls", "fakedns"},')
-          change('service/controller/inboundbuilder.go', '\t\tproxySetting.IVCheck = true\n\t\tif config.DisableIVCheck {\n\t\t\tproxySetting.IVCheck = false\n\t\t}', '\t\t// Core removed legacy SS IV replay checking. Do not silently weaken existing settings.\n\t\tif !C.Contains(shadowaead_2022.List, cipher) && !config.DisableIVCheck {\n\t\t\treturn nil, fmt.Errorf("legacy Shadowsocks IVCheck unsupported by core 26.11.9; use Shadowsocks 2022 or VLESS")\n\t\t}')
-          change('service/controller/userbuilder.go', 'return shadowsocks.CipherType_NONE', 'return shadowsocks.CipherType_UNKNOWN')
-          PY
-          gofmt -w app/mydispatcher/sniffer.go cmd/distro/all/all.go app/mydispatcher/default.go app/mydispatcher/fakednssniffer.go service/controller/control.go service/controller/userbuilder.go service/controller/inboundbuilder.go
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new, count=1):
-              p = Path(path)
-              s = p.read_text()
-              assert s.count(old) == count, (path, old, s.count(old))
-              p.write_text(s.replace(old, new))
-          model = 'api/newV2board/model.go'
-          change(model, 'type v2ray struct {', '''type vlessEncryptionSettings struct {
-              Mode string `json:"mode"`
-              RTT string `json:"rtt"`
-              Ticket string `json:"ticket"`
-              PrivateKey string `json:"private_key"`
-              ServerPadding string `json:"server_padding"`
-          }
-          type v2ray struct {
-              Encryption string `json:"encryption"`
-              EncryptionSettings vlessEncryptionSettings `json:"encryption_settings"`
-          ''')
-          change(model, 'VlessNetworkSettings struct {', 'VlessNetworkSettings *struct {')
-          change(model, 'ServiceName string           '+chr(96)+'json:"serviceName"'+chr(96), 'ServiceName string '+chr(96)+'json:"serviceName"'+chr(96)+'\n\t\tMode string '+chr(96)+'json:"mode"'+chr(96)+'\n\t\tExtra json.RawMessage '+chr(96)+'json:"extra"'+chr(96), 2)
-          change('api/apimodel.go', 'VlessFlow           string\n', 'VlessFlow           string\n\tVlessDecryption string\n\tXHTTPMode string\n\tXHTTPExtra json.RawMessage\n')
-          parser = 'api/newV2board/v2board.go'
-          change(parser, '"encoding/json"', '"encoding/json"\n\t"encoding/base64"')
-          change(parser, 'if c.EnableVless {\n\t\ts.NetworkSettings = s.VlessNetworkSettings\n\t}', '''if (c.EnableVless || strings.EqualFold(c.NodeType, "vless")) && s.VlessNetworkSettings != nil {
-                  s.NetworkSettings = *s.VlessNetworkSettings
-              }
-              decryption := "none"
-              if c.EnableVless || strings.EqualFold(c.NodeType, "vless") {
-                  switch s.Encryption {
-                  case "", "none":
-                  case "mlkem768x25519plus":
-                      e := s.EncryptionSettings
-                      if e.Mode == "" { e.Mode = "native" }
-                      if e.Mode != "native" && e.Mode != "xorpub" && e.Mode != "random" {
-                          return nil, fmt.Errorf("invalid VLESS encryption mode")
-                      }
-                      if e.RTT == "" { e.RTT = "1rtt" }
-                      if e.RTT == "1rtt" { e.Ticket = "0s" } else if e.RTT == "0rtt" {
-                          if e.Ticket == "" { e.Ticket = "600s" }
-                      } else { return nil, fmt.Errorf("invalid VLESS encryption RTT") }
-                      if ok, _ := regexp.MatchString("^[0-9]+(-[0-9]+)?s$", e.Ticket); !ok {
-                          return nil, fmt.Errorf("invalid VLESS encryption ticket")
-                      }
-                      key, err := base64.RawURLEncoding.DecodeString(e.PrivateKey)
-                      if err != nil || (len(key) != 32 && len(key) != 64) {
-                          return nil, fmt.Errorf("invalid VLESS encryption server key")
-                      }
-                      parts := []string{s.Encryption, e.Mode, e.Ticket}
-                      if e.ServerPadding != "" { parts = append(parts, e.ServerPadding) }
-                      decryption = strings.Join(append(parts, e.PrivateKey), ".")
-                      if _, err := (&conf.VLessInboundConfig{Decryption: decryption}).Build(); err != nil {
-                          return nil, fmt.Errorf("invalid VLESS decryption configuration")
-                      }
-                  default:
-                      return nil, fmt.Errorf("unsupported VLESS encryption type")
-                  }
-              }''')
-          change(parser, 'case "httpupgrade", "splithttp":', 'case "httpupgrade", "splithttp", "xhttp":')
-          change(parser, 'VlessFlow:         s.VlessFlow,', 'VlessFlow:         s.VlessFlow,\n\t\tVlessDecryption: decryption,\n\t\tXHTTPMode: s.NetworkSettings.Mode,\n\t\tXHTTPExtra: s.NetworkSettings.Extra,')
-          change(parser, 'json.Unmarshal(b, server)', 'if err := json.Unmarshal(b, server); err != nil { return nil, fmt.Errorf("invalid node config JSON") }')
-          change(parser, 'return nil, fmt.Errorf("parse node info failed: %s, \\nError: %v", res.String(), err)', 'return nil, fmt.Errorf("parse node info failed: %v", err)')
-          inbound = 'service/controller/inboundbuilder.go'
-          change(inbound, 'protocol = "vless"', '''protocol = "vless"
-                  decryption := nodeInfo.VlessDecryption
-                  if decryption == "" { decryption = "none" }
-                  if decryption != "none" && config.EnableFallback {
-                      return nil, fmt.Errorf("VLESS encryption cannot be combined with fallback")
-                  }''')
-          change(inbound, 'Decryption: "none",', 'Decryption: decryption,', 2)
-          change(inbound, 'splithttpSetting := &conf.SplitHTTPConfig{\n\t\t\tPath: nodeInfo.Path,\n\t\t\tHost: nodeInfo.Host,\n\t\t}', 'splithttpSetting := &conf.SplitHTTPConfig{\n\t\t\tPath: nodeInfo.Path,\n\t\t\tHost: nodeInfo.Host,\n\t\t\tMode: nodeInfo.XHTTPMode,\n\t\t\tExtra: nodeInfo.XHTTPExtra,\n\t\t}')
-          change(inbound, 'return inboundDetourConfig.Build()', '''built, err := inboundDetourConfig.Build()
-              if err != nil && nodeInfo.VlessDecryption != "" && nodeInfo.VlessDecryption != "none" {
-                  return nil, fmt.Errorf("encrypted VLESS inbound configuration failed (details suppressed to protect server key)")
-              }
-              return built, err''')
-          PY
-          gofmt -w api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/inboundbuilder.go
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('../core/common/protocol/http/headers.go')
-          s = p.read_text()
-          assert s.count('"net/http"') == 1
-          marker = 'func ApplyTrustedXForwardedFor(header http.Header, trusted []string, remoteAddr net.Addr) net.Addr {'
-          assert s.count(marker) == 1
-          s = s.replace(marker, marker + '''
-              // VDT: trust Cloudflare visitor headers only on Cloudflare peer IPs.
-              for _, t := range trusted {
-                  if strings.EqualFold(t, "CF-Connecting-IP") {
-                      return applyCloudflareVisitorIP(header, remoteAddr)
-                  }
-              }
-          ''')
-          p.write_text(s)
-          p = Path('../core/common/protocol/http/vdt_cloudflare.go')
-          p.write_text('''package http
-
-          import (
-              "net/http"
-              "net/netip"
-              stdnet "net"
-              "strings"
-
-              "github.com/xtls/xray-core/common/net"
-          )
-
-          // Published Cloudflare origin-facing IP ranges, verified 2026-12-01.
-          // https://www.cloudflare.com/ips-v4 and /ips-v6
-          var cloudflarePrefixes = func() []netip.Prefix {
-              ranges := []string{
-                  "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
-                  "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
-                  "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
-                  "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
-                  "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
-                  "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
-                  "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
-              }
-              out := make([]netip.Prefix, 0, len(ranges))
-              for _, r := range ranges { out = append(out, netip.MustParsePrefix(r)) }
-              return out
-          }()
-
-          func applyCloudflareVisitorIP(header http.Header, remoteAddr net.Addr) net.Addr {
-              if remoteAddr == nil { return remoteAddr }
-              host, _, err := stdnet.SplitHostPort(remoteAddr.String())
-              if err != nil { return remoteAddr }
-              peer, err := netip.ParseAddr(host)
-              if err != nil { return remoteAddr }
-              peer = peer.Unmap().WithZone("")
-              allowed := false
-              for _, p := range cloudflarePrefixes {
-                  if p.Contains(peer) { allowed = true; break }
-              }
-              if !allowed { return remoteAddr }
-              values := header.Values("CF-Connecting-IP")
-              if len(values) != 1 { return remoteAddr }
-              visitor, err := netip.ParseAddr(strings.TrimSpace(values[0]))
-              if err != nil || visitor.Zone() != "" { return remoteAddr }
-              visitor = visitor.Unmap()
-              if !visitor.IsGlobalUnicast() || visitor.IsPrivate() { return remoteAddr }
-              return &net.TCPAddr{IP: visitor.AsSlice(), Port: 0}
-          }
-          ''')
-          # No change to other callers of the original helper.
-          p = Path('../core/common/protocol/http/headers.go')
-          p = Path('../core/common/protocol/http/vdt_cloudflare_test.go')
-          p.write_text('''package http
-
-          import (
-              "net/http"
-              stdnet "net"
-              "testing"
-          )
-
-          func TestVDTCloudflareVisitorIP(t *testing.T) {
-              for _, tc := range []struct{
-                  name, peer, visitor, xff, want string
-              }{
-                  {"cloudflare", "172.68.211.168", "8.8.8.8", "1.1.1.1, 8.8.8.8", "8.8.8.8"},
-                  {"cloudflare-v6", "2606:4700::1", "2001:4860::8888", "1.1.1.1", "2001:4860::8888"},
-                  {"direct-spoof", "9.9.9.9", "8.8.8.8", "8.8.8.8", "9.9.9.9"},
-                  {"missing-header", "172.68.211.168", "", "8.8.8.8", "172.68.211.168"},
-                  {"invalid-header", "172.68.211.168", "8.8.8.8, 1.1.1.1", "8.8.8.8", "172.68.211.168"},
-                  {"private-header", "172.68.211.168", "10.0.0.1", "", "172.68.211.168"},
-                  {"direct-no-header", "9.9.9.9", "", "", "9.9.9.9"},
-              } {
-                  t.Run(tc.name, func(t *testing.T) {
-                      h := make(http.Header)
-                      if tc.visitor != "" { h.Set("CF-Connecting-IP", tc.visitor) }
-                      if tc.xff != "" { h.Set("X-Forwarded-For", tc.xff) }
-                      addr := &stdnet.TCPAddr{IP: stdnet.ParseIP(tc.peer), Port: 12345}
-                      got := ApplyTrustedXForwardedFor(h, []string{"CF-Connecting-IP"}, addr)
-                      host, _, err := stdnet.SplitHostPort(got.String())
-                      if err != nil || host != tc.want { t.Fatalf("got %v, want %s", got, tc.want) }
-                  })
-              }
-          }
-          ''')
-          p = Path('service/controller/inboundbuilder.go')
-          s = p.read_text()
-          marker = '\tinboundDetourConfig.StreamSetting = streamSetting'
-          assert s.count(marker) == 1
-          s = s.replace(marker, '''    // VDT: restore real IP only for HTTP transports, with peer validation in core.
-              switch networkType {
-              case "websocket", "ws", "httpupgrade", "splithttp", "xhttp":
-                  if streamSetting.SocketSettings == nil {
-                      streamSetting.SocketSettings = &conf.SocketConfig{}
-                  }
-                  streamSetting.SocketSettings.TrustedXForwardedFor = []string{"CF-Connecting-IP"}
-              }
-          ''' + marker)
-          p.write_text(s)
-          PY
-          gofmt -w service/controller/inboundbuilder.go ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudflare.go ../core/common/protocol/http/vdt_cloudflare_test.go
-          curl --fail --silent --show-error --location --retry 3 --max-time 60 https://ip-ranges.amazonaws.com/ip-ranges.json -o /tmp/vdt-aws-ip-ranges.json
-          python3 - <<'PY'
-          import json, ipaddress
-          from pathlib import Path
-          doc = json.loads(Path('/tmp/vdt-aws-ip-ranges.json').read_text())
-          ranges = sorted({str(ipaddress.ip_network(row[key], strict=True))
-              for field, key in [('prefixes', 'ip_prefix'), ('ipv6_prefixes', 'ipv6_prefix')]
-              for row in doc[field] if row['service'] == 'CLOUDFRONT_ORIGIN_FACING'})
-          assert any(':' not in p for p in ranges) and any(':' in p for p in ranges)
-          base = Path('../core/common/protocol/http')
-          (base / 'vdt_cloudfront_ranges.go').write_text('package http\n\nimport "net/netip"\n\n// AWS CLOUDFRONT_ORIGIN_FACING, generated at build time.\nvar cloudfrontOriginPrefixes = []netip.Prefix{\n' + ''.join('\tnetip.MustParsePrefix(' + json.dumps(p) + '),\n' for p in ranges) + '}\n')
-          print('CloudFront origin-facing prefixes:', len(ranges), 'AWS createDate:', doc.get('createDate'))
-          (base / 'vdt_cloudfront.go').write_text('''package http
-
-          import (
-              "net/http"
-              "net/netip"
-              stdnet "net"
-              "strings"
-              "github.com/xtls/xray-core/common/net"
-          )
-
-          // Only trust AWS origin-facing peers. The last XFF entry is the viewer
-          // address appended by CloudFront for a direct custom origin.
-          // Do not trust earlier viewer-supplied XFF entries.
-          func applyCloudfrontVisitorIP(header http.Header, remoteAddr net.Addr) (net.Addr, bool) {
-              if remoteAddr == nil { return remoteAddr, false }
-              host, _, err := stdnet.SplitHostPort(remoteAddr.String())
-              if err != nil { return remoteAddr, false }
-              peer, err := netip.ParseAddr(host)
-              if err != nil { return remoteAddr, false }
-              peer = peer.Unmap().WithZone("")
-              allowed := false
-              for _, p := range cloudfrontOriginPrefixes {
-                  if p.Contains(peer) { allowed = true; break }
-              }
-              if !allowed { return remoteAddr, false }
-              values := header.Values("X-Forwarded-For")
-              if len(values) == 0 { return remoteAddr, true }
-              // HTTP combines repeated header field lines in arrival order.
-              last := values[len(values)-1]
-              if i := strings.LastIndexByte(last, ','); i >= 0 { last = last[i+1:] }
-              visitor, err := netip.ParseAddr(strings.TrimSpace(last))
-              if err != nil || visitor.Zone() != "" { return remoteAddr, true }
-              visitor = visitor.Unmap()
-              if !visitor.IsGlobalUnicast() || visitor.IsPrivate() { return remoteAddr, true }
-              // Never turn a known CloudFront origin-facing peer into a viewer.
-              for _, p := range cloudfrontOriginPrefixes {
-                  if p.Contains(visitor) { return remoteAddr, true }
-              }
-              return &net.TCPAddr{IP: visitor.AsSlice(), Port: 0}, true
-          }
-          ''')
-          p = base / 'headers.go'
-          s = p.read_text()
-          old = 'return applyCloudflareVisitorIP(header, remoteAddr)'
-          assert s.count(old) == 1
-          s = s.replace(old, '''if addr, matched := applyCloudfrontVisitorIP(header, remoteAddr); matched {
-                          return addr
-                      }
-                      return applyCloudflareVisitorIP(header, remoteAddr)''')
-          p.write_text(s)
-          (base / 'vdt_cloudfront_test.go').write_text('''package http
-
-          import (
-              "net/http"
-              stdnet "net"
-              "testing"
-          )
-
-          func TestVDTCloudfrontVisitorIP(t *testing.T) {
-              var peer4, peer6 string
-              for _, p := range cloudfrontOriginPrefixes {
-                  if p.Addr().Is4() && peer4 == "" { peer4 = p.Addr().String() }
-                  if p.Addr().Is6() && peer6 == "" { peer6 = p.Addr().String() }
-              }
-              if peer4 == "" || peer6 == "" { t.Fatal("missing AWS origin ranges") }
-              for _, tc := range []struct {
-                  name, peer string
-                  xff []string
-                  cf, want string
-                  port int
-              }{
-                  {"viewer", peer4, []string{"8.8.8.8"}, "", "8.8.8.8", 0},
-                  {"spoofed-prefix", peer4, []string{"1.1.1.1, 8.8.8.8"}, "9.9.9.9", "8.8.8.8", 0},
-                  {"multiple-lines", peer4, []string{"1.1.1.1", "8.8.8.8"}, "", "8.8.8.8", 0},
-                  {"ipv6", peer6, []string{"2001:4860::8888"}, "", "2001:4860::8888", 0},
-                  {"mapped-ipv4", peer4, []string{"::ffff:8.8.8.8"}, "", "8.8.8.8", 0},
-                  {"direct-spoof", "9.9.9.9", []string{"8.8.8.8"}, "8.8.8.8", "9.9.9.9", 12345},
-                  {"missing", peer4, nil, "", peer4, 12345},
-                  {"invalid-tail", peer4, []string{"8.8.8.8, invalid"}, "", peer4, 12345},
-                  {"private-tail", peer4, []string{"10.0.0.1"}, "", peer4, 12345},
-                  {"cdn-tail", peer4, []string{"8.8.8.8, " + peer4}, "", peer4, 12345},
-                  {"cloudflare-unchanged", "172.68.211.168", []string{"1.1.1.1"}, "8.8.8.8", "8.8.8.8", 0},
-              } {
-                  t.Run(tc.name, func(t *testing.T) {
-                      h := make(http.Header)
-                      for _, v := range tc.xff { h.Add("X-Forwarded-For", v) }
-                      if tc.cf != "" { h.Set("CF-Connecting-IP", tc.cf) }
-                      addr := &stdnet.TCPAddr{IP: stdnet.ParseIP(tc.peer), Port: 12345}
-                      got := ApplyTrustedXForwardedFor(h, []string{"CF-Connecting-IP"}, addr)
-                      want := (&stdnet.TCPAddr{IP: stdnet.ParseIP(tc.want), Port: tc.port}).String()
-                      if got.String() != want { t.Fatalf("got %v, want %s", got, want) }
-                  })
-              }
-          }
-          ''')
-          PY
-          gofmt -w ../core/common/protocol/http/headers.go ../core/common/protocol/http/vdt_cloudfront*.go
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new, count=1):
-              p=Path(path)
-              s=p.read_text()
-              assert s.count(old)==count,(path,old,s.count(old))
-              p.write_text(s.replace(old,new))
-          change('common/limiter/limiter.go', 'type InboundInfo struct {', 'type InboundInfo struct {\n\tVDTSeen vdtSeen')
-          change('api/newV2board/model.go', 'type user struct {', 'type user struct {\n\tPanelDeviceLimit int `json:"device_limit"`')
-          change('api/apimodel.go', 'DeviceLimit int\n}', 'DeviceLimit int\n\tPanelDeviceLimit int\n}')
-          change('api/newV2board/v2board.go', 'u.DeviceLimit = c.DeviceLimit // todo waiting v2board send configuration', 'u.DeviceLimit = c.DeviceLimit // preserve existing limiter\n\t\tu.PanelDeviceLimit = users[i].PanelDeviceLimit')
-          change('app/mydispatcher/default.go', '\t}\n\n\treturn inboundLink, outboundLink, nil', '\t\tif touch := d.Limiter.VDTActivity(sessionInbound.Tag, user.Email, sessionInbound.Source.Address.IP().String(), int(sessionInbound.Source.Port)); touch != nil {\n\t\t\tinboundLink.Writer = &vdtActivityWriter{writer: inboundLink.Writer, touch: touch}\n\t\t\toutboundLink.Writer = &vdtActivityWriter{writer: outboundLink.Writer, touch: touch}\n\t\t}\n\t}\n\n\treturn inboundLink, outboundLink, nil')
-          change('service/controller/controller.go', '"fmt"', '"fmt"\n\t"os"')
-          change('service/controller/controller.go', '\t// Report Illegal user', '''    // VDT direct telemetry: no effect on existing online or traffic counters.
-              if os.Getenv("VDT_DIRECT_REPORT") == "1" {
-                  if r, ok := c.apiClient.(interface { ReportVDTOnlineUsers(map[int]map[string]int64, bool) error }); ok {
-                      snapshot, partial := c.dispatcher.Limiter.VDTOnlineSnapshot(c.Tag)
-                      if err := r.ReportVDTOnlineUsers(snapshot, partial); err != nil { c.logger.Print(err) } else { c.logger.Printf("VDT direct report: %d users, partial=%t (shadow)", len(snapshot), partial) }
-                  }
-              }
-          \t// Report Illegal user''')
-          Path('common/limiter/vdt_direct.go').write_text("package limiter\n\nimport (\n \"net/netip\"\n \"os\"\n \"sync\"\n \"sync/atomic\"\n \"time\"\n httpcore \"github.com/xtls/xray-core/common/protocol/http\"\n)\n\nconst vdtTTL = 90*time.Second\nconst vdtMax = 50000\ntype vdtKey struct { uid int; ip string }\ntype vdtSeen struct { mu sync.Mutex; entries map[vdtKey]time.Time; partial bool }\nfunc (s *vdtSeen) touch(key vdtKey, now time.Time) {\n s.mu.Lock(); defer s.mu.Unlock()\n if s.entries==nil {s.entries=make(map[vdtKey]time.Time)}\n if _,ok:=s.entries[key]; !ok && len(s.entries)>=vdtMax {s.partial=true;return}\n s.entries[key]=now\n}\nfunc (s *vdtSeen) snapshot(now time.Time) (map[int]map[string]int64,bool) {\n s.mu.Lock();defer s.mu.Unlock()\n out:=make(map[int]map[string]int64)\n for k,t:=range s.entries {\n  age:=now.Sub(t)\n  if age>=vdtTTL {delete(s.entries,k);continue}\n  if age<0 {age=0}\n  if out[k.uid]==nil {out[k.uid]=make(map[string]int64)}\n  out[k.uid][k.ip]=int64(age/time.Second)\n }\n partial:=s.partial;s.partial=false\n return out,partial\n}\nfunc vdtIP(raw string, port int, allowDirect bool)(string,bool){\n a,err:=netip.ParseAddr(raw);if err!=nil||a.Zone()!=\"\" {return \"\",false};a=a.Unmap()\n if !a.IsGlobalUnicast()||a.IsPrivate()||a.IsLoopback()||a.IsLinkLocalUnicast()||httpcore.VDTIsCDNAddress(a) {return \"\",false}\n // A zero port is V7's sentinel for a verified HTTP CDN visitor.\n // Ordinary peer addresses are opt-in only, for independently verified direct nodes.\n if port!=0 && !allowDirect {return \"\",false}\n return a.String(),true\n}\nvar vdtEnabled=os.Getenv(\"VDT_DIRECT_REPORT\")==\"1\"\nvar vdtAllowDirect=os.Getenv(\"VDT_DIRECT_PEER\")==\"1\"\n\nfunc (l *Limiter) VDTActivity(tag,email,raw string,port int) func(){\n if !vdtEnabled{return nil}\n ip,ok:=vdtIP(raw,port,vdtAllowDirect);if !ok{return nil}\n v,ok:=l.InboundInfo.Load(tag);if !ok{return nil};in:=v.(*InboundInfo)\n u,ok:=in.UserInfo.Load(email);if !ok{return nil};uid:=u.(UserInfo).UID;if uid<=0{return nil}\n key:=vdtKey{uid,ip}\n var last atomic.Int64\n return func(){\n  now:=time.Now();n:=now.Unix();old:=last.Load()\n  if n-old<20||!last.CompareAndSwap(old,n){return}\n  in.VDTSeen.touch(key,now)\n }\n}\nfunc (l *Limiter) VDTOnlineSnapshot(tag string)(map[int]map[string]int64,bool){\n if v,ok:=l.InboundInfo.Load(tag);ok {return v.(*InboundInfo).VDTSeen.snapshot(time.Now())}\n return map[int]map[string]int64{},true\n}\n")
-          Path('common/limiter/vdt_direct_test.go').write_text("package limiter\nimport(\"testing\";\"time\")\nfunc TestVDTDirectSnapshot(t *testing.T){\n var s vdtSeen;now:=time.Now()\n s.touch(vdtKey{1,\"8.8.8.8\"},now.Add(-95*time.Second))\n s.touch(vdtKey{1,\"9.9.9.9\"},now.Add(-5*time.Second))\n s.touch(vdtKey{1,\"9.9.9.9\"},now.Add(-2*time.Second))\n s.touch(vdtKey{2,\"9.9.9.9\"},now)\n r,p:=s.snapshot(now)\n if p||len(r)!=2||len(r[1])!=1||r[1][\"9.9.9.9\"]!=2||len(r[2])!=1 {t.Fatalf(\"unexpected snapshot: %v %v\",r,p)}\n}\nfunc TestVDTDirectIP(t *testing.T){\n for _,tc:=range []struct{ip string;port int; direct,ok bool}{\n {\"8.8.8.8\",0,false,true},{\"8.8.8.8\",12345,false,false},{\"8.8.8.8\",12345,true,true},\n {\"172.68.211.168\",0,true,false},{\"10.0.0.1\",0,true,false},{\"::ffff:8.8.8.8\",0,false,true},{\"2001:4860::8888\",0,false,true},\n }{_,ok:=vdtIP(tc.ip,tc.port,tc.direct);if ok!=tc.ok{t.Fatalf(\"source %s: %v\",tc.ip,ok)}}\n}\n")
-          Path('app/mydispatcher/vdt_activity.go').write_text("package mydispatcher\n\nimport (\n \"github.com/xtls/xray-core/common\"\n \"github.com/xtls/xray-core/common/buf\"\n)\n\ntype vdtActivityWriter struct {\n writer buf.Writer\n touch func()\n}\nfunc (w *vdtActivityWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {\n n:=mb.Len()\n err:=w.writer.WriteMultiBuffer(mb)\n if err==nil&&n>0 {w.touch()}\n return err\n}\nfunc (w *vdtActivityWriter) Close() error {return common.Close(w.writer)}\nfunc (w *vdtActivityWriter) Interrupt(){common.Interrupt(w.writer)}\n")
-          Path('api/newV2board/vdt_direct.go').write_text("package newV2board\n\nimport (\n \"bytes\"\n \"encoding/json\"\n \"fmt\"\n \"io\"\n \"net/http\"\n \"net/url\"\n \"os\"\n \"strconv\"\n \"strings\"\n \"time\"\n)\n\nvar vdtReportClient=&http.Client{\n Timeout:5*time.Second,\n CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse},\n}\nfunc(c *APIClient) ReportVDTOnlineUsers(users map[int]map[string]int64,partial bool)error{\n if os.Getenv(\"VDT_DIRECT_REPORT\")!=\"1\"{return nil}\n u,err:=url.Parse(strings.TrimRight(c.APIHost,\"/\")+\"/api/v1/server/UniProxy/vdtAlive\")\n if err!=nil||u.Scheme!=\"https\"||u.Host==\"\"||u.User!=nil{return fmt.Errorf(\"VDT direct report requires HTTPS panel\")}\n typ:=strings.ToLower(c.NodeType);if c.NodeType==\"V2ray\"&&c.EnableVless{typ=\"vless\"}\n q:=u.Query();q.Set(\"node_id\",strconv.Itoa(c.NodeID));q.Set(\"node_type\",typ);q.Set(\"token\",c.Key);u.RawQuery=q.Encode()\n body,err:=json.Marshal(struct{Users map[int]map[string]int64 `json:\"users\"`;Partial bool `json:\"partial\"`}{users,partial})\n if err!=nil||len(body)>4*1024*1024{return fmt.Errorf(\"VDT direct report payload invalid or too large\")}\n req,err:=http.NewRequest(http.MethodPost,u.String(),bytes.NewReader(body))\n if err!=nil{return fmt.Errorf(\"VDT direct report request invalid\")}\n req.Header.Set(\"Content-Type\",\"application/json\");req.Header.Set(\"Accept\",\"application/json\")\n req.Header.Set(\"User-Agent\",\"VDT-XrayR-Direct/8\")\n resp,err:=vdtReportClient.Do(req);if err!=nil{return fmt.Errorf(\"VDT direct report transport failure\")};defer resp.Body.Close()\n if resp.StatusCode!=200{return fmt.Errorf(\"VDT direct report HTTP %d\",resp.StatusCode)}\n var ack struct{VDTShadow bool `json:\"vdt_shadow\"`}\n if err=json.NewDecoder(io.LimitReader(resp.Body,4096)).Decode(&ack);err!=nil||!ack.VDTShadow{return fmt.Errorf(\"VDT direct report endpoint not acknowledged\")}\n return nil\n}\n")
-          Path('../core/common/protocol/http/vdt_cdn_address.go').write_text("package http\nimport \"net/netip\"\nfunc VDTIsCDNAddress(a netip.Addr)bool{\n a=a.Unmap()\n for _,p:=range cloudflarePrefixes {if p.Contains(a){return true}}\n for _,p:=range cloudfrontOriginPrefixes {if p.Contains(a){return true}}\n return false\n}\n")
-          PY
-          gofmt -w common/limiter/vdt_direct*.go common/limiter/limiter.go app/mydispatcher/vdt_activity.go app/mydispatcher/default.go api/newV2board/vdt_direct.go api/newV2board/model.go api/newV2board/v2board.go api/apimodel.go service/controller/controller.go ../core/common/protocol/http/vdt_cdn_address.go
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new, count=1):
-              p=Path(path)
-              s=p.read_text()
-              assert s.count(old)==count,(path,old,s.count(old))
-              p.write_text(s.replace(old,new))
-          core='../core/app/dispatcher/'
-          Path(core+'vdt_activity.go').write_text("package dispatcher\nimport (\n \"context\"\n \"sync\"\n \"github.com/xtls/xray-core/common/session\"\n \"github.com/xtls/xray-core/features/stats\"\n)\ntype VDTActivityHook func(tag,email,ip string,port int) func()\nvar vdtHooks sync.Map\nfunc VDTRegisterActivity(sm stats.Manager, hook VDTActivityHook) {\n if sm!=nil && hook!=nil {vdtHooks.Store(sm,hook)}\n}\nfunc VDTUnregisterActivity(sm stats.Manager) {\n if sm!=nil {vdtHooks.Delete(sm)}\n}\nfunc vdtActivity(ctx context.Context, sm stats.Manager) func(){\n if sm==nil {return nil}\n h,ok:=vdtHooks.Load(sm);if !ok{return nil}\n in:=session.InboundFromContext(ctx)\n if in==nil||in.User==nil||in.User.Email==\"\"||in.Source.Address==nil||!in.Source.Address.Family().IsIP(){return nil}\n return h.(VDTActivityHook)(in.Tag,in.User.Email,in.Source.Address.IP().String(),int(in.Source.Port))\n}\n")
-          Path(core+'vdt_activity_test.go').write_text("package dispatcher\nimport (\n \"context\"\n \"testing\"\n \"github.com/xtls/xray-core/common/net\"\n \"github.com/xtls/xray-core/common/protocol\"\n \"github.com/xtls/xray-core/common/session\"\n \"github.com/xtls/xray-core/features/stats\"\n)\nfunc TestVDTOfficialActivity(t *testing.T){\n sm:=&stats.NoopManager{}\n n:=0\n VDTRegisterActivity(sm,func(tag,email,ip string,port int)func(){\n  if tag!=\"test\"||email!=\"test|u|42\"||ip!=\"8.8.8.8\"||port!=0 {t.Fatalf(\"bad metadata %s %s %s %d\",tag,email,ip,port)}\n  return func(){n++}\n })\n defer VDTUnregisterActivity(sm)\n if vdtActivity(context.Background(),sm)!=nil{t.Fatal(\"anonymous observed\")}\n ctx:=session.ContextWithInbound(context.Background(),&session.Inbound{Tag:\"test\",User:&protocol.MemoryUser{Email:\"test|u|42\"},Source:net.TCPDestination(net.ParseAddress(\"8.8.8.8\"),0)})\n touch:=vdtActivity(ctx,sm)\n if touch==nil{t.Fatal(\"missing hook\")};touch()\n if n!=1{t.Fatal(n)}\n VDTUnregisterActivity(sm)\n if vdtActivity(ctx,sm)!=nil{t.Fatal(\"unregister failed\")}\n}\n")
-          change('app/mydispatcher/default.go', 'd.Limiter = limiter.New()', 'd.Limiter = limiter.New()\n\tdispatcher.VDTRegisterActivity(sm, d.Limiter.VDTActivity)')
-          change('app/mydispatcher/default.go', 'func (*DefaultDispatcher) Close() error {\n\treturn nil', 'func (d *DefaultDispatcher) Close() error {\n\tdispatcher.VDTUnregisterActivity(d.stats)\n\treturn nil')
-          change(core+'stats.go', 'type SizeStatWriter struct {', 'type SizeStatWriter struct {\n\tVDTTouch func()')
-          change(core+'stats.go', 'w.Counter.Add(int64(mb.Len()))\n\treturn w.Writer.WriteMultiBuffer(mb)', 'n := mb.Len()\n\tw.Counter.Add(int64(n))\n\terr := w.Writer.WriteMultiBuffer(mb)\n\tif err == nil && n > 0 && w.VDTTouch != nil { w.VDTTouch() }\n\treturn err')
-          change('../core/common/buf/io.go', 'type TimeoutWrapperReader struct {', 'type TimeoutWrapperReader struct {\n\tVDTTouch func()')
-          p=Path('../core/common/buf/io.go')
-          s=p.read_text()
-          start=s.index('func (r *TimeoutWrapperReader) ReadMultiBuffer()')
-          end=s.index('// Writer extends',start)
-          part=s[start:end]
-          assert part.count('return r.mb, r.err')==3
-          part=part.replace('return r.mb, r.err','if r.VDTTouch != nil && r.mb.Len() > 0 { r.VDTTouch() }\n\t\treturn r.mb, r.err')
-          p.write_text(s[:start]+part+s[end:])
-          change(core+'default.go', '\treturn inboundLink, outboundLink\n}', '''    if touch := vdtActivity(ctx, d.stats); touch != nil {
-                  touch()
-                  if w, ok := inboundLink.Writer.(*SizeStatWriter); ok { w.VDTTouch = touch }
-                  if w, ok := outboundLink.Writer.(*SizeStatWriter); ok { w.VDTTouch = touch }
-              }
-          \treturn inboundLink, outboundLink
-          }''')
-          change(core+'default.go', '\treturn link\n}', '''    if touch := vdtActivity(ctx, statsManager); touch != nil {
-                  touch()
-                  if r, ok := link.Reader.(*buf.TimeoutWrapperReader); ok { r.VDTTouch = touch }
-                  if w, ok := link.Writer.(*SizeStatWriter); ok { w.VDTTouch = touch }
-              }
-          \treturn link
-          }''')
-          PY
-          gofmt -w app/mydispatcher/default.go ../core/app/dispatcher/vdt_activity*.go ../core/app/dispatcher/default.go ../core/app/dispatcher/stats.go ../core/common/buf/io.go
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new, count=1):
-              p=Path(path)
-              s=p.read_text()
-              assert s.count(old)==count,(path,old,s.count(old))
-              p.write_text(s.replace(old,new))
-          Path('common/limiter/vdt_smart.go').write_text("package limiter\n\nimport (\n \"context\"\n \"log\"\n \"os\"\n \"sort\"\n \"strconv\"\n \"sync\"\n \"time\"\n \"github.com/XrayR-project/XrayR/api\"\n)\n\nvar smartUID,_=strconv.Atoi(os.Getenv(\"VDT_SMART_UID\"))\nvar smartMode=os.Getenv(\"VDT_SMART_MODE\")\nconst smartGrace=10*time.Minute\nconst smartBlock=15*time.Minute\nconst smartFresh=150*time.Second\nconst smartGap=85*time.Second\nconst smartMaxLinks=8192\n\ntype smartLink struct{ip string;stop func()}\ntype smartState struct{\n mu sync.Mutex\n limit int\n synced,last,since time.Time\n first map[string]time.Time\n blocked map[string]time.Time\n links map[uint64]smartLink\n next uint64\n overflow bool\n}\nfunc (s *smartState) reset(){s.first=nil;s.blocked=nil;s.since=time.Time{};s.last=time.Time{}}\nfunc (s *smartState) healthy(now time.Time)bool{\n return s.limit>0&&s.limit<=10000&&!s.synced.IsZero()&&now.Sub(s.synced)>=0&&now.Sub(s.synced)<=smartFresh&&!s.last.IsZero()&&now.Sub(s.last)>=0&&now.Sub(s.last)<=smartGap&&!s.overflow\n}\nfunc (s *smartState) syncLimit(limit int,now time.Time){\n s.mu.Lock();defer s.mu.Unlock()\n if s.limit!=limit||now.Sub(s.synced)>smartFresh{s.reset()}\n s.limit=limit;s.synced=now\n}\nfunc (s *smartState) advance(now time.Time, ips map[string]int64, complete,enforce bool)(int,int,bool,[]func()){\n s.mu.Lock();defer s.mu.Unlock()\n if s.overflow&&len(s.links)==0{s.overflow=false}\n if !complete||s.overflow||s.limit<=0||s.limit>10000||s.synced.IsZero()||now.Sub(s.synced)<0||now.Sub(s.synced)>smartFresh{\n  s.reset();return 0,0,false,nil\n }\n if !s.last.IsZero()&&(now.Sub(s.last)<0||now.Sub(s.last)>smartGap){s.reset()}\n s.last=now\n for ip,t:=range s.blocked{if !now.Before(t){delete(s.blocked,ip)}}\n next:=make(map[string]time.Time)\n for ip,age:=range ips{\n  if age<0||age>=90{continue}\n  if _,ok:=s.blocked[ip];ok{continue}\n  first,ok:=s.first[ip];if !ok{first=now}\n  next[ip]=first\n }\n s.first=next\n n:=len(next)\n if n<s.limit+2{s.since=time.Time{};return n,0,false,nil}\n if s.since.IsZero(){s.since=now}\n if now.Sub(s.since)<smartGrace{return n,0,false,nil}\n rank:=make([]string,0,n)\n for ip:=range next{rank=append(rank,ip)}\n sort.Slice(rank,func(i,j int)bool{a,b:=next[rank[i]],next[rank[j]];if a.Equal(b){return rank[i]<rank[j]};return a.Before(b)})\n excess:=n-s.limit-1\n // Do not choose between equally old observations at the boundary.\n if next[rank[excess-1]].Equal(next[rank[excess]]){return n,0,true,nil}\n candidates:=make(map[string]bool)\n for _,ip:=range rank[:excess]{if now.Sub(next[ip])>=smartGrace{candidates[ip]=true}}\n if !enforce||len(candidates)==0{return n,len(candidates),false,nil}\n if s.blocked==nil{s.blocked=make(map[string]time.Time)}\n for ip:=range candidates{s.blocked[ip]=now.Add(smartBlock);delete(s.first,ip)}\n var stops []func()\n for _,link:=range s.links{if candidates[link.ip]{stops=append(stops,link.stop)}}\n return n,len(candidates),false,stops\n}\nfunc (s *smartState) admit(now time.Time,ip string,stop func())(func(),bool){\n s.mu.Lock();defer s.mu.Unlock()\n if !s.healthy(now)&&!s.last.IsZero(){s.reset()}\n if s.healthy(now)&&now.Before(s.blocked[ip]){return nil,false}\n if len(s.links)>=smartMaxLinks{s.overflow=true;s.reset();return nil,true}\n if s.links==nil{s.links=make(map[uint64]smartLink)}\n s.next++;id:=s.next;s.links[id]=smartLink{ip,stop}\n return func(){s.mu.Lock();delete(s.links,id);s.mu.Unlock()},true\n}\nfunc (l *Limiter) smart(tag string)*smartState{\n v,_:=l.VDTSmart.LoadOrStore(tag,&smartState{});return v.(*smartState)\n}\nfunc (l *Limiter) VDTSmartSync(tag string,users *[]api.UserInfo){\n if smartUID<=0||(smartMode!=\"monitor\"&&smartMode!=\"enforce\")||users==nil{return}\n limit:=0;known:=0;hist:=make(map[int]int)\n for _,u:=range *users{hist[u.PanelDeviceLimit]++;if u.PanelDeviceLimit>0{known++};if u.UID==smartUID{limit=u.PanelDeviceLimit}}\n l.smart(tag).syncLimit(limit,time.Now())\n log.Printf(\"VDT SMART scope=local mode=%s users=%d positive_limits=%d histogram=%v pilot_uid=%d limit=%d\",smartMode,len(*users),known,hist,smartUID,limit)\n}\nfunc (l *Limiter) VDTSmartEvaluate(tag string,users map[int]map[string]int64,complete bool){\n if smartUID<=0||(smartMode!=\"monitor\"&&smartMode!=\"enforce\"){return}\n s:=l.smart(tag)\n n,k,tie,stops:=s.advance(time.Now(),users[smartUID],complete,smartMode==\"enforce\")\n log.Printf(\"VDT SMART scope=local mode=%s uid=%d observed=%d candidates=%d ambiguous=%t complete=%t cancel_links=%d\",smartMode,smartUID,n,k,tie,complete,len(stops))\n for _,stop:=range stops{stop()}\n}\nfunc (l *Limiter) VDTSmartAdmission(tag,email,raw string,port int,ctx context.Context,interrupt func())(context.Context,func(),bool){\n noop:=func(){}\n if smartMode!=\"enforce\"||smartUID<=0{return ctx,noop,true}\n ip,ok:=vdtIP(raw,port,vdtAllowDirect);if !ok{return ctx,noop,true}\n v,ok:=l.InboundInfo.Load(tag);if !ok{return ctx,noop,true}\n u,ok:=v.(*InboundInfo).UserInfo.Load(email);if !ok||u.(UserInfo).UID!=smartUID{return ctx,noop,true}\n child,cancel:=context.WithCancel(ctx)\n var once sync.Once\n stop:=func(){once.Do(func(){cancel();interrupt()})}\n release,allow:=l.smart(tag).admit(time.Now(),ip,stop)\n if !allow{cancel();log.Printf(\"VDT SMART denied uid=%d scope=local\",smartUID);return ctx,noop,false}\n if release==nil{cancel();return ctx,noop,true}\n return child,func(){release();cancel()},true\n}\n")
-          Path('common/limiter/vdt_smart_test.go').write_text("package limiter\nimport(\"testing\";\"time\")\nfunc TestVDTSmartLocal(t *testing.T){\n var s smartState\n t0:=time.Unix(100000,0)\n s.syncLimit(1,t0)\n n,k,_,_:=s.advance(t0,map[string]int64{\"a\":0},true,true);if n!=1||k!=0{t.Fatal(n,k)}\n t1:=t0.Add(60*time.Second);s.syncLimit(1,t1)\n n,k,_,_ = s.advance(t1,map[string]int64{\"a\":0,\"b\":0},true,true);if n!=2||k!=0{t.Fatal(n,k)}\n t2:=t1.Add(time.Minute);s.syncLimit(1,t2)\n ips:=map[string]int64{\"a\":0,\"b\":0,\"c\":0}\n _,k,_,_=s.advance(t2,ips,true,true);if k!=0{t.Fatal(\"grace\")}\n count:=0\n release,ok:=s.admit(t2,\"a\",func(){count++});if !ok{t.Fatal(\"early block\")};defer release()\n for i:=1;i<=9;i++{at:=t2.Add(time.Duration(i)*time.Minute);s.syncLimit(1,at);_,k,_,_=s.advance(at,ips,true,true);if k!=0{t.Fatal(\"early\",i)}}\n at:=t2.Add(10*time.Minute);s.syncLimit(1,at)\n n,k,tie,stops:=s.advance(at,ips,true,true);if n!=3||k!=1||tie||len(stops)!=1{t.Fatal(n,k,tie,len(stops))}\n for _,f:=range stops{f()};if count!=1{t.Fatal(\"cancel not called\")}\n if _,ok=s.admit(at,\"a\",func(){});ok{t.Fatal(\"blocked admitted\")}\n if free,ok:=s.admit(at,\"b\",func(){});!ok{t.Fatal(\"good IP denied\")}else{free()}\n s.advance(at.Add(time.Minute),ips,false,true)\n if free,ok:=s.admit(at.Add(time.Minute),\"a\",func(){});!ok{t.Fatal(\"fail open\")}else{free()}\n}\nfunc TestVDTSmartLocalTieAndLimit(t *testing.T){\n var s smartState;t0:=time.Unix(100000,0)\n ips:=map[string]int64{\"a\":0,\"b\":0,\"c\":0}\n for i:=0;i<=10;i++{at:=t0.Add(time.Duration(i)*time.Minute);s.syncLimit(1,at);_,k,tie,_:=s.advance(at,ips,true,true);if k!=0||i==10&&!tie{t.Fatal(\"tie\",i,k,tie)}}\n at:=t0.Add(11*time.Minute);s.syncLimit(2,at);n,k,_,_:=s.advance(at,ips,true,true);if n!=3||k!=0{t.Fatal(\"limit change\")}\n}\n")
-          Path('../core/app/dispatcher/vdt_admission.go').write_text("package dispatcher\nimport (\n \"context\"\n \"sync\"\n \"github.com/xtls/xray-core/common\"\n \"github.com/xtls/xray-core/common/session\"\n \"github.com/xtls/xray-core/features/stats\"\n \"github.com/xtls/xray-core/transport\"\n)\ntype VDTAdmissionHook func(tag,email,ip string,port int,ctx context.Context,stop func())(context.Context,func(),bool)\nvar vdtAdmissionHooks sync.Map\nfunc VDTRegisterAdmission(sm stats.Manager,h VDTAdmissionHook){if sm!=nil&&h!=nil{vdtAdmissionHooks.Store(sm,h)}}\nfunc VDTUnregisterAdmission(sm stats.Manager){if sm!=nil{vdtAdmissionHooks.Delete(sm)}}\nfunc VDTDispatchGuard(ctx context.Context,sm stats.Manager,link *transport.Link)(context.Context,func(),bool){\n noop:=func(){}\n h,ok:=vdtAdmissionHooks.Load(sm);if !ok{return ctx,noop,true}\n in:=session.InboundFromContext(ctx)\n if in==nil||in.User==nil||in.User.Email==\"\"||in.Source.Address==nil||!in.Source.Address.Family().IsIP(){return ctx,noop,true}\n reader,writer:=link.Reader,link.Writer\n interrupt:=func(){common.Interrupt(writer);common.Interrupt(reader)}\n child,done,allow:=h.(VDTAdmissionHook)(in.Tag,in.User.Email,in.Source.Address.IP().String(),int(in.Source.Port),ctx,interrupt)\n if !allow{interrupt()}\n return child,done,allow\n}\n")
-          change('common/limiter/limiter.go','type Limiter struct {','type Limiter struct {\n\tVDTSmart sync.Map')
-          change('app/mydispatcher/default.go','dispatcher.VDTRegisterActivity(sm, d.Limiter.VDTActivity)','dispatcher.VDTRegisterActivity(sm, d.Limiter.VDTActivity)\n\tdispatcher.VDTRegisterAdmission(sm, d.Limiter.VDTSmartAdmission)')
-          change('app/mydispatcher/default.go','dispatcher.VDTUnregisterActivity(d.stats)','dispatcher.VDTUnregisterActivity(d.stats)\n\tdispatcher.VDTUnregisterAdmission(d.stats)')
-          change('service/controller/controller.go','\t// Add Rule Manager','\tc.dispatcher.Limiter.VDTSmartSync(c.Tag, userInfo)\n\t// Add Rule Manager')
-          change('service/controller/controller.go','\tc.userList = newUserInfo\n\treturn nil','\tc.userList = newUserInfo\n\tc.dispatcher.Limiter.VDTSmartSync(c.Tag, newUserInfo)\n\treturn nil')
-          p=Path('service/controller/controller.go')
-          s=p.read_text()
-          old='if err := r.ReportVDTOnlineUsers(snapshot, partial); err != nil { c.logger.Print(err) } else { c.logger.Printf("VDT direct report: %d users, partial=%t (shadow)", len(snapshot), partial) }'
-          # Earlier gofmt already ran; use exact formatted block.
-          oldfmt='if err := r.ReportVDTOnlineUsers(snapshot, partial); err != nil {\n\t\t\t\tc.logger.Print(err)\n\t\t\t} else {\n\t\t\t\tc.logger.Printf("VDT direct report: %d users, partial=%t (shadow)", len(snapshot), partial)\n\t\t\t}'
-          assert s.count(oldfmt)==1, 'report block not found'
-          s=s.replace(oldfmt,'reportErr := r.ReportVDTOnlineUsers(snapshot, partial)\n\t\t\tc.dispatcher.Limiter.VDTSmartEvaluate(c.Tag, snapshot, reportErr == nil && !partial)\n\t\t\tif reportErr != nil { c.logger.Print(reportErr) } else { c.logger.Printf("VDT direct report: %d users, partial=%t (shadow)", len(snapshot), partial) }')
-          p.write_text(s)
-          for p,fn in [('../core/app/dispatcher/default.go','VDTDispatchGuard'),('app/mydispatcher/default.go','dispatcher.VDTDispatchGuard')]:
-              change(p,'\tif accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {','\tguardCtx, done, allow := '+fn+'(ctx, d.stats, link)\n\tif !allow { return }\n\tdefer done()\n\tctx = guardCtx\n\tif accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {')
-          PY
-          gofmt -w common/limiter/vdt_smart*.go common/limiter/limiter.go service/controller/controller.go app/mydispatcher/default.go ../core/app/dispatcher/vdt_admission.go ../core/app/dispatcher/default.go
-          python3 - <<'PY'
-          from pathlib import Path
-          def change(path, old, new):
-              p=Path(path);s=p.read_text()
-              assert s.count(old)==1,(path,old,s.count(old))
-              p.write_text(s.replace(old,new))
-          Path('common/limiter/vdt_global.lua').write_text("redis.replicate_commands()\nlocal now = tonumber(redis.call('TIME')[1])\nlocal function decode(s)\n  if not s then return nil end\n  local ok,x=pcall(cjson.decode,s)\n  if not ok or type(x)~='table' then return nil end\n  return x\nend\nlocal function empty()\n  return {active={},blocks={},since={},strikes=0,lastStrike=0,lastEval=0,version='',mode=''}\nend\nlocal raw=redis.call('GET',KEYS[1])\nlocal st=decode(raw)\nif raw and not st then\n  return cjson.encode({healthy=false,reason='invalid-state',blocked={},observed=0,confirmed=0,candidates=0,strikes=0,version=''})\nend\nst=st or empty()\nlocal function save()\n  redis.call('SET',KEYS[1],cjson.encode(st),'EX',86400)\nend\nlocal function unhealthy(reason)\n  st.since={};st.active={};st.lastEval=0\n  save()\n  return cjson.encode({healthy=false,reason=reason,blocked={},observed=0,confirmed=0,candidates=0,strikes=st.strikes,version=st.version})\nend\nlocal slot=tonumber(ARGV[1])\nlocal mine=decode(ARGV[2])\nif not slot or slot<2 or slot>#KEYS or slot~=math.floor(slot) or #KEYS<3 or #KEYS>17 or not mine then\n  return unhealthy('invalid-snapshot')\nend\nmine.at=now\nredis.call('SET',KEYS[slot],cjson.encode(mine),'EX',20)\nlocal version,lim,mode=nil,nil,nil\nlocal latest={}\nlocal total=0\nfor i=2,#KEYS do\n  local row=decode(redis.call('GET',KEYS[i]))\n  if not row or type(row.at)~='number' or now-row.at<0 or now-row.at>=20 then return unhealthy('missing-peer') end\n  if row.valid~=true or type(row.version)~='string' or #row.version~=64 or type(row.limit)~='number' or row.limit<1 or row.limit>10000 or row.limit~=math.floor(row.limit) or (row.mode~='global-monitor' and row.mode~='global-enforce') or type(row.ips)~='table' then return unhealthy('incomplete-peer') end\n  if version and (version~=row.version or lim~=row.limit or mode~=row.mode) then return unhealthy('limit-or-mode-mismatch') end\n  version,lim,mode=row.version,row.limit,row.mode\n  local count=0\n  for ip,age in pairs(row.ips) do\n    count=count+1\n    if count>2048 or type(ip)~='string' or #ip>45 or type(age)~='number' or age<0 or age>=90 then return unhealthy('snapshot-bound') end\n    local seen=row.at-age\n    if now-seen<90 and (not latest[ip] or latest[ip]<seen) then\n      if not latest[ip] then total=total+1 end\n      latest[ip]=seen\n    end\n  end\n  if total>4096 then return unhealthy('aggregate-bound') end\nend\nif st.version~=version or st.mode~=mode then\n  st=empty();st.version=version;st.mode=mode\nend\nif st.lastEval>now or (st.lastEval>0 and now-st.lastEval>=20) then\n  st.since={};st.active={}\nend\nst.lastEval=now\nif st.lastStrike>now or now-st.lastStrike>=86400 then st.strikes=0;st.lastStrike=0 end\nfor ip,untilAt in pairs(st.blocks) do\n  if untilAt<=now then st.blocks[ip]=nil end\nend\nlocal next={}\nfor ip,a in pairs(st.active) do\n  if not st.blocks[ip] and now-a.last<90 and now-a.last>=0 then next[ip]=a end\nend\nfor ip,seen in pairs(latest) do\n  if not st.blocks[ip] then\n    local prev=next[ip]\n    if not prev then next[ip]={first=seen,last=seen}\n    elseif seen>prev.last then\n      if seen-prev.last>=90 then next[ip]={first=seen,last=seen}\n      else prev.last=seen end\n    end\n  end\nend\nlocal n=0\nlocal confirmed={}\nfor ip,a in pairs(next) do\n  n=n+1\n  if n>4096 then return unhealthy('history-bound') end\n  -- An idle cache entry alone cannot trigger a new block. Require repeated\n  -- observations over >=60s and activity in the last 40s for every counted candidate.\n  if now-a.last<=40 and a.last-a.first>=60 then\n    confirmed[#confirmed+1]={ip=ip,first=a.first,last=a.last}\n  end\nend\nst.active=next\nlocal thresholds={lim+2,lim+3,lim+4}\nlocal delays={300,180,120}\nlocal eligible=false\nfor i=1,3 do\n  local key=tostring(i)\n  if n>=thresholds[i] then\n    if not st.since[key] then st.since[key]=now end\n    if #confirmed>=thresholds[i] and now-st.since[key]>=delays[i] then eligible=true end\n  else st.since[key]=nil end\nend\nlocal candidates=0\nif eligible then\n  table.sort(confirmed,function(a,b)\n    if a.first~=b.first then return a.first<b.first end\n    if a.last~=b.last then return a.last<b.last end\n    return a.ip<b.ip\n  end)\n  candidates=#confirmed-lim-1\n  if candidates>0 and mode=='global-enforce' then\n    local duration=300\n    if st.strikes>0 then duration=900 end\n    st.strikes=math.min(st.strikes+1,1000000);st.lastStrike=now\n    for i=1,candidates do\n      local ip=confirmed[i].ip\n      st.blocks[ip]=now+duration;st.active[ip]=nil\n    end\n    -- Each new excess episode must earn its own grace period.\n    st.since={}\n  end\nend\nlocal blocked={}\nif mode=='global-enforce' then\n  for ip,untilAt in pairs(st.blocks) do blocked[ip]=untilAt-now end\nend\nsave()\nreturn cjson.encode({healthy=true,reason='ok',version=version,observed=n,confirmed=#confirmed,candidates=candidates,strikes=st.strikes,blocked=blocked})\n")
-          Path('common/limiter/vdt_global.go').write_text("package limiter\n\nimport (\n \"context\"\n \"crypto/sha256\"\n \"crypto/tls\"\n \"crypto/x509\"\n _ \"embed\"\n \"encoding/hex\"\n \"encoding/json\"\n \"fmt\"\n \"log\"\n \"net/netip\"\n \"os\"\n \"regexp\"\n \"sort\"\n \"strings\"\n \"time\"\n\n \"github.com/XrayR-project/XrayR/api\"\n \"github.com/redis/go-redis/v9\"\n)\n\n//go:embed vdt_global.lua\nvar globalLua string\nconst globalFresh=15*time.Second\nconst globalTick=5*time.Second\nvar globalName=regexp.MustCompile(\"^[a-zA-Z0-9_-]{1,40}$\")\nfunc globalMode()bool{return smartMode==\"global-monitor\"||smartMode==\"global-enforce\"}\ntype globalSnapshot struct{\n Limit int `json:\"limit\"`\n Version string `json:\"version\"`\n Mode string `json:\"mode\"`\n Valid bool `json:\"valid\"`\n IPs map[string]int64 `json:\"ips\"`\n}\ntype globalReply struct{\n Healthy bool `json:\"healthy\"`\n Reason string `json:\"reason\"`\n Version string `json:\"version\"`\n Observed int `json:\"observed\"`\n Confirmed int `json:\"confirmed\"`\n Candidates int `json:\"candidates\"`\n Strikes int `json:\"strikes\"`\n Blocked map[string]int64 `json:\"blocked\"`\n}\ntype globalConfig struct{client *redis.Client;keys []string;slot int;node string}\nfunc loadGlobalConfig()(*globalConfig,error){\n node,scope:=os.Getenv(\"VDT_GLOBAL_NODE\"),os.Getenv(\"VDT_GLOBAL_SCOPE\")\n peers:=strings.Split(os.Getenv(\"VDT_GLOBAL_PEERS\"),\",\")\n if !globalName.MatchString(node)||!globalName.MatchString(scope)||len(peers)<2||len(peers)>16{return nil,fmt.Errorf(\"invalid global pilot roster\")}\n sort.Strings(peers)\n slot:=0\n for i,p:=range peers{\n  if !globalName.MatchString(p)||(i>0&&p==peers[i-1]){return nil,fmt.Errorf(\"invalid global pilot peer\")}\n  if p==node{slot=i+2}\n }\n if slot==0{return nil,fmt.Errorf(\"node not in global pilot roster\")}\n addr:=os.Getenv(\"VDT_GLOBAL_REDIS_ADDR\")\n serverName:=os.Getenv(\"VDT_GLOBAL_REDIS_NAME\")\n if addr==\"\"||serverName==\"\"{return nil,fmt.Errorf(\"missing redis endpoint or TLS name\")}\n ca,err:=os.ReadFile(os.Getenv(\"VDT_GLOBAL_REDIS_CA\"));if err!=nil{return nil,fmt.Errorf(\"redis CA unavailable\")}\n roots:=x509.NewCertPool();if !roots.AppendCertsFromPEM(ca){return nil,fmt.Errorf(\"invalid redis CA\")}\n cert,err:=tls.LoadX509KeyPair(os.Getenv(\"VDT_GLOBAL_REDIS_CERT\"),os.Getenv(\"VDT_GLOBAL_REDIS_KEY\"));if err!=nil{return nil,fmt.Errorf(\"redis client certificate unavailable\")}\n password,err:=os.ReadFile(os.Getenv(\"VDT_GLOBAL_REDIS_PASSWORD_FILE\"));if err!=nil||len(strings.TrimSpace(string(password)))<24{return nil,fmt.Errorf(\"redis password unavailable\")}\n user:=os.Getenv(\"VDT_GLOBAL_REDIS_USER\");if user==\"\"{return nil,fmt.Errorf(\"redis ACL user missing\")}\n client:=redis.NewClient(&redis.Options{Addr:addr,Username:user,Password:strings.TrimSpace(string(password)),Protocol:2,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,ServerName:serverName,RootCAs:roots,Certificates:[]tls.Certificate{cert}},DialTimeout:2*time.Second,ReadTimeout:2*time.Second,WriteTimeout:2*time.Second,ContextTimeoutEnabled:true,MaxRetries:-1,PoolSize:2})\n digest:=sha256.Sum256([]byte(scope+\"|\"+strings.Join(peers,\",\")))\n prefix:=fmt.Sprintf(\"vdt:smart:v83:{%s:%d}:\",hex.EncodeToString(digest[:8]),smartUID)\n keys:=[]string{prefix+\"state\"}\n for _,p:=range peers{keys=append(keys,prefix+\"node:\"+p)}\n return &globalConfig{client:client,keys:keys,slot:slot,node:node},nil\n}\nfunc (l *Limiter) VDTGlobalSync(tag string,users *[]api.UserInfo){\n if !globalMode()||smartUID<=0||users==nil{return}\n s:=l.smart(tag)\n lim,ver:=0,\"\"\n for _,u:=range *users{\n  if u.UID==smartUID&&u.PanelDeviceLimit>0&&u.PanelDeviceLimit<=10000&&u.UUID!=\"\"{\n   lim=u.PanelDeviceLimit\n   h:=sha256.Sum256([]byte(fmt.Sprintf(\"%d|%s|%d\",u.UID,u.UUID,lim)));ver=hex.EncodeToString(h[:]);break\n  }\n }\n now:=time.Now()\n s.mu.Lock()\n if s.globalVersion!=ver||s.limit!=lim||now.Sub(s.synced)>smartFresh{s.reset()}\n s.globalVersion=ver;s.limit=lim;s.synced=now\n s.mu.Unlock()\n log.Printf(\"VDT GLOBAL panel sync uid=%d limit=%d\",smartUID,lim)\n l.VDTGlobalOnce.Do(func(){go l.globalLoop(tag,s)})\n}\nfunc (s *smartState) globalClear(){\n s.mu.Lock();s.blocked=nil;s.last=time.Time{};s.mu.Unlock()\n}\nfunc (s *smartState) globalSnapshot(now time.Time)(int,string,bool){\n s.mu.Lock();defer s.mu.Unlock()\n if s.overflow&&len(s.links)==0{s.overflow=false}\n return s.limit,s.globalVersion,s.limit>0&&len(s.globalVersion)==64&&!s.synced.IsZero()&&now.Sub(s.synced)>=0&&now.Sub(s.synced)<=smartFresh&&!s.overflow\n}\nfunc (s *smartState) globalApply(start time.Time,version string,reply globalReply)([]func(),bool){\n s.mu.Lock();defer s.mu.Unlock()\n if !reply.Healthy||reply.Version!=version||s.globalVersion!=version||s.limit<=0||time.Since(s.synced)>smartFresh||s.overflow||time.Since(start)>globalFresh{\n  s.blocked=nil;s.last=time.Time{};return nil,false\n }\n next:=map[string]time.Time{}\n if len(reply.Blocked)>4096{s.blocked=nil;s.last=time.Time{};return nil,false}\n for ip,seconds:=range reply.Blocked{\n  a,e:=netip.ParseAddr(ip)\n  if e!=nil||a.String()!=ip||seconds<1||seconds>900{s.blocked=nil;s.last=time.Time{};return nil,false}\n  if smartMode==\"global-enforce\"{next[ip]=start.Add(time.Duration(seconds)*time.Second)}\n }\n wasFresh:=!s.last.IsZero()&&start.Sub(s.last)<=globalFresh\n var stops []func()\n for _,link:=range s.links{\n  if time.Now().Before(next[link.ip])&&(!wasFresh||!start.Before(s.blocked[link.ip])){stops=append(stops,link.stop)}\n }\n s.blocked=next;s.last=start\n return stops,true\n}\nfunc (l *Limiter) globalLoop(tag string,s *smartState){\n cfg,err:=loadGlobalConfig()\n if err!=nil{log.Printf(\"VDT GLOBAL disabled: %v\",err);s.globalClear();return}\n defer cfg.client.Close()\n tick:=time.NewTicker(globalTick);defer tick.Stop()\n for {\n  start:=time.Now()\n  lim,ver,valid:=s.globalSnapshot(start)\n  ips:=map[string]int64{}\n  if v,ok:=l.InboundInfo.Load(tag);ok{\n   snap,partial:=v.(*InboundInfo).VDTGlobalSeen.snapshot(start)\n   valid=valid&&!partial\n   for ip,age:=range snap[smartUID]{if age>=0&&age<90{ips[ip]=age}}\n  }else{valid=false}\n  if len(ips)>2048{valid=false;ips=map[string]int64{}}\n  body,e:=json.Marshal(globalSnapshot{Limit:lim,Version:ver,Mode:smartMode,Valid:valid,IPs:ips})\n  var reply globalReply\n  if e==nil{\n   ctx,cancel:=context.WithTimeout(context.Background(),3*time.Second)\n   // EVAL is used deliberately: no SCRIPT LOAD/EVALSHA privilege is required.\n   result,err:=cfg.client.Eval(ctx,globalLua,cfg.keys,cfg.slot,string(body)).Text()\n   cancel()\n   e=err\n   if e==nil{e=json.Unmarshal([]byte(result),&reply)}\n  }\n  if e!=nil{\n   s.globalClear()\n   log.Printf(\"VDT GLOBAL node=%s uid=%d healthy=false reason=redis-unavailable\",cfg.node,smartUID)\n  }else{\n   stops,ok:=s.globalApply(start,ver,reply)\n   log.Printf(\"VDT GLOBAL node=%s uid=%d healthy=%t reason=%s observed=%d confirmed=%d candidates=%d strikes=%d blocked=%d cancel_links=%d\",cfg.node,smartUID,ok,reply.Reason,reply.Observed,reply.Confirmed,reply.Candidates,reply.Strikes,len(reply.Blocked),len(stops))\n   for _,stop:=range stops{stop()}\n  }\n  <-tick.C\n }\n}\n")
-          Path('common/limiter/vdt_global_test.go').write_text("package limiter\nimport(\n \"context\"\n \"encoding/json\"\n \"fmt\"\n \"os\"\n \"strings\"\n \"testing\"\n \"time\"\n \"github.com/redis/go-redis/v9\"\n)\nfunc TestVDTGlobalRedis(t *testing.T){\n addr:=os.Getenv(\"VDT_TEST_REDIS\")\n if addr==\"\"{t.Fatal(\"real Redis test endpoint required\")}\n c:=redis.NewClient(&redis.Options{Addr:addr,Protocol:2});defer c.Close()\n ctx:=context.Background()\n keys:=[]string{\"vdt:smart:v83:{ci}:state\",\"vdt:smart:v83:{ci}:node:a\",\"vdt:smart:v83:{ci}:node:b\"}\n if err:=c.Del(ctx,keys...).Err();err!=nil{t.Fatal(err)}\n defer c.Del(ctx,keys...)\n source:=strings.Replace(globalLua,\"local now = tonumber(redis.call('TIME')[1])\",\"local now = tonumber(ARGV[3])\",1)\n if source==globalLua{t.Fatal(\"clock test replacement missing\")}\n ver:=strings.Repeat(\"a\",64)\n run:=func(now int,slot,limit int,version,mode string,valid bool,ips map[string]int64)globalReply{\n  t.Helper()\n  b,e:=json.Marshal(globalSnapshot{Limit:limit,Version:version,Mode:mode,Valid:valid,IPs:ips});if e!=nil{t.Fatal(e)}\n  s,e:=c.Eval(ctx,source,keys,slot,string(b),now).Text();if e!=nil{t.Fatal(e)}\n  var r globalReply;if e=json.Unmarshal([]byte(s),&r);e!=nil{t.Fatal(e,s)};return r\n }\n base:=100000\n for i:=0;i<=340;i+=5{\n  a:=map[string]int64{\"8.8.8.8\":0}\n  b:=map[string]int64{\"8.8.8.8\":0}\n  if i>=20{b[\"9.9.9.9\"]=0};if i>=40{b[\"1.1.1.1\"]=0}\n  r1:=run(base+i,2,1,ver,\"global-enforce\",true,a)\n  r:=run(base+i,3,1,ver,\"global-enforce\",true,b)\n  if !r.Healthy{t.Fatal(\"peer complete\",i,r)}\n  if i<40&&r.Observed>2{t.Fatal(\"dedup\",i,r)}\n  if i<340&&len(r.Blocked)>0{t.Fatal(\"early block\",i,r)}\n  if i==340{\n   if r.Blocked[\"8.8.8.8\"]!=300||r.Strikes!=1{t.Fatal(\"expected oldest block\",r1,r)}\n  }\n }\n r:=run(base+345,2,1,ver,\"global-enforce\",true,map[string]int64{\"8.8.8.8\":0})\n if r.Blocked[\"8.8.8.8\"]!=295{t.Fatal(\"shared block\",r)}\n r=run(base+370,2,1,ver,\"global-enforce\",true,map[string]int64{})\n if r.Healthy||len(r.Blocked)!=0{t.Fatal(\"missing peer fail-open\",r)}\n r=run(base+370,3,1,ver,\"global-enforce\",true,map[string]int64{})\n if !r.Healthy||r.Blocked[\"8.8.8.8\"]!=270{t.Fatal(\"restore\",r)}\n newver:=strings.Repeat(\"b\",64)\n r=run(base+375,2,2,newver,\"global-enforce\",true,map[string]int64{})\n if r.Healthy{t.Fatal(\"mismatched limits\",r)}\n r=run(base+375,3,2,newver,\"global-enforce\",true,map[string]int64{})\n if !r.Healthy||len(r.Blocked)!=0||r.Strikes!=0{t.Fatal(\"changed limit\",r)}\n if err:=c.Del(ctx,keys...).Err();err!=nil{t.Fatal(err)}\n for i:=0;i<=150;i+=5{\n  a:=map[string]int64{\"8.8.8.8\":0,\"9.9.9.9\":0}\n  b:=map[string]int64{\"1.1.1.1\":0,\"4.2.2.2\":0,\"208.67.222.222\":0}\n  run(base+i,2,1,ver,\"global-monitor\",true,a)\n  r=run(base+i,3,1,ver,\"global-monitor\",true,b)\n  if len(r.Blocked)>0||r.Strikes!=0{t.Fatal(\"monitor blocked\",r)}\n  if i>=120&&r.Candidates!=3{t.Fatal(\"heavy monitor\",i,r)}\n }\n r=run(base+155,2,1,ver,\"global-monitor\",false,map[string]int64{})\n if r.Healthy{t.Fatal(\"incomplete peer\",r)}\n fmt.Println(\"VDT Redis global scenarios passed\")\n}\nfunc TestVDTGlobalLocalApply(t *testing.T){\n var s smartState\n now:=time.Now()\n s.limit=1;s.synced=now;s.globalVersion=strings.Repeat(\"a\",64)\n _,ok:=s.globalApply(now,s.globalVersion,globalReply{Healthy:true,Version:s.globalVersion,Blocked:map[string]int64{}})\n if !ok{t.Fatal(\"healthy rejected\")}\n _,ok=s.globalApply(now,s.globalVersion,globalReply{Healthy:false})\n if ok||!s.last.IsZero(){t.Fatal(\"fail open\")}\n}\n")
-          change('common/limiter/limiter.go','type InboundInfo struct {','type InboundInfo struct {\n\tVDTGlobalSeen vdtSeen')
-          change('common/limiter/limiter.go','type Limiter struct {','type Limiter struct {\n\tVDTGlobalOnce sync.Once')
-          change('common/limiter/vdt_smart.go','type smartState struct {','type smartState struct {\n\tglobalVersion string')
-          change('common/limiter/vdt_smart.go','func (s *smartState) healthy(now time.Time) bool {','func (s *smartState) healthy(now time.Time) bool {\n\tgap := smartGap\n\tif globalMode() { gap = globalFresh }')
-          change('common/limiter/vdt_smart.go','now.Sub(s.last) <= smartGap','now.Sub(s.last) <= gap')
-          change('common/limiter/vdt_smart.go','func (l *Limiter) VDTSmartSync(tag string, users *[]api.UserInfo) {','func (l *Limiter) VDTSmartSync(tag string, users *[]api.UserInfo) {\n\tif globalMode() { l.VDTGlobalSync(tag,users); return }')
-          change('common/limiter/vdt_smart.go','if smartMode != "enforce" || smartUID <= 0 {','if (smartMode != "enforce" && smartMode != "global-enforce") || smartUID <= 0 {')
-          change('common/limiter/vdt_direct.go','in.VDTSeen.touch(key, now)','in.VDTSeen.touch(key, now)\n\t\tif globalMode() && uid==smartUID { in.VDTGlobalSeen.touch(key,now) }')
-          PY
-          gofmt -w common/limiter/vdt_global*.go common/limiter/vdt_smart.go common/limiter/vdt_direct.go common/limiter/limiter.go
-          go mod edit -go=1.27.0 -replace=github.com/xtls/xray-core=../core
-          go mod tidy
-          go test github.com/xtls/xray-core/common/protocol/http -run '^TestVDTCloud(flare|front)VisitorIP$' -count=1
-          go test ./common/limiter -run '^TestVDTDirect' -count=1
-          go test github.com/xtls/xray-core/app/dispatcher -run '^Test(VDTOfficialActivity|StatsWriter)$' -count=1
-          go test ./common/limiter -run '^TestVDTSmartLocal' -count=1
-      - name: Test atomic global policy on real Redis
-        shell: bash
-        working-directory: xrayr
         run: |
           set -euo pipefail
           if ! command -v redis-server >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y redis-server
           fi
-          redis-server --bind 127.0.0.1 --port 16399 --save "" --appendonly no --daemonize yes --pidfile /tmp/vdt-ci-redis.pid
+          redis-server --bind 127.0.0.1 --port 16399 --save "" --appendonly no --daemonize yes --pidfile /tmp/vdt-scale-redis.pid
           trap 'redis-cli -p 16399 shutdown nosave || true' EXIT
           redis-cli -p 16399 ping
-          VDT_TEST_REDIS=127.0.0.1:16399 go test ./common/limiter -run '^TestVDTGlobal' -count=1 -v
-      - name: Compile Linux amd64 and verify
-        shell: bash
-        working-directory: xrayr
-        run: |
-          set -euo pipefail
-          mkdir -p ../dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o ../dist/XrayR-linux-amd64 .
-          cd ../dist
-          ./XrayR-linux-amd64 version | tee version.txt
-          grep -Fq '0.9.6' version.txt
-          go version -m XrayR-linux-amd64 | tee build-info.txt
-          grep -Fq 'github.com/xtls/xray-core' build-info.txt
-          sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8.3-global-redis-opt-in-v8.2-base' > manifest.txt
+          python3 scale.py | tee scale-results.txt
+          test -s scale-results.json
+          cat scale-results.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: XrayR-v83-global-linux-amd64
-          path: dist/
-      - name: Publish experimental prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="xrayr-v8.3-global-redis-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Experimental two-or-more-node Redis pilot. Explicit UID, roster and mode required. TLS mutual authentication, fail-open on missing peers, atomic Redis policy. No web or journal changes. Live multi-node validation required."
+          name: v84-scale-lab-results
+          path: |
+            scale-results.json
+            scale-results.txt
+            baseline.lua
+            candidate.lua
+            scale.py
