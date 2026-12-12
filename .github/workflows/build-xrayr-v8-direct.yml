@@ -1,13 +1,13 @@
-name: Build XrayR V8.7 per-node source policy
+name: Build XrayR V8.8 transport test
 on:
   workflow_dispatch:
   push:
-    branches: [v8.7-source-policy]
+    branches: [v8.8-transport-test]
     paths: ['.github/workflows/build-xrayr-v8-direct.yml']
 permissions:
   contents: write
 concurrency:
-  group: xrayr-v87-source-policy
+  group: xrayr-v88-transport-test
   cancel-in-progress: false
 jobs:
   build:
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache: false
       - name: Fetch pinned upstream source
         shell: bash
@@ -601,6 +601,152 @@ jobs:
           go test ./common/limiter -run '^TestVDTDirect' -count=1
           go test github.com/xtls/xray-core/app/dispatcher -run '^Test(VDTOfficialActivity|StatsWriter)$' -count=1
           go test ./common/limiter -run '^TestVDTSmartLocal' -count=1
+      - name: V8.8 opt-in transport improvements and diagnostics
+        shell: bash
+        working-directory: xrayr
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, old, new):
+              p=Path(path); s=p.read_text()
+              assert s.count(old)==1,(path,old,s.count(old))
+              p.write_text(s.replace(old,new,1))
+          # Keep canonical Host field; remove the redundant deprecated header only.
+          p='service/controller/inboundbuilder.go'
+          change(p, '\t\theaders := make(map[string]string)\n\t\theaders["Host"] = nodeInfo.Host\n', '')
+          change(p, '\t\t\tHeaders:             headers,\n', '')
+          change(p, '\tinboundDetourConfig.StreamSetting = streamSetting', '\tif err := vdtV88Transport(streamSetting, networkType); err != nil { return nil, err }\n\tinboundDetourConfig.StreamSetting = streamSetting')
+          Path('service/controller/vdt_v88_transport.go').write_text('''package controller
+          import (
+              "fmt"
+              "os"
+              "strconv"
+              "github.com/xtls/xray-core/infra/conf"
+          )
+          // Defaults preserve V8.7 behavior; activate only on a canary node.
+          func vdtV88Heartbeat(raw string)(uint32,error){
+              if raw=="" || raw=="0" {return 0,nil}
+              n,e:=strconv.ParseUint(raw,10,32)
+              if e!=nil || n<15 || n>300 {return 0,fmt.Errorf("VDT_V88_WS_HEARTBEAT must be 0 or 15..300 seconds")}
+              return uint32(n),nil
+          }
+          func vdtV88Transport(s *conf.StreamConfig, network string) error {
+              if network!="websocket" && network!="ws" {return nil}
+              heartbeat,e:=vdtV88Heartbeat(os.Getenv("VDT_V88_WS_HEARTBEAT"));if e!=nil{return e}
+              if s.WSSettings!=nil && heartbeat>0{s.WSSettings.HeartbeatPeriod=heartbeat}
+              switch os.Getenv("VDT_V88_TCP_KEEPALIVE"){
+              case "", "0":
+              case "1":
+                  if s.SocketSettings==nil{s.SocketSettings=&conf.SocketConfig{}}
+                  s.SocketSettings.TCPKeepAliveIdle=30
+                  s.SocketSettings.TCPKeepAliveInterval=15
+              default:return fmt.Errorf("VDT_V88_TCP_KEEPALIVE must be 0 or 1")
+              }
+              return nil
+          }
+          ''')
+          Path('service/controller/vdt_v88_transport_test.go').write_text('''package controller
+          import (
+              "testing"
+              "github.com/xtls/xray-core/infra/conf"
+          )
+          func TestVDTV88Transport(t *testing.T){
+              t.Setenv("VDT_V88_WS_HEARTBEAT","30"); t.Setenv("VDT_V88_TCP_KEEPALIVE","1")
+              s:=&conf.StreamConfig{WSSettings:&conf.WebSocketConfig{Host:"example.com",Path:"/test"},SocketSettings:&conf.SocketConfig{TrustedXForwardedFor:[]string{"CF-Connecting-IP"}}}
+              if e:=vdtV88Transport(s,"websocket");e!=nil{t.Fatal(e)}
+              if s.WSSettings.HeartbeatPeriod!=30 || s.SocketSettings.TCPKeepAliveIdle!=30 || s.SocketSettings.TCPKeepAliveInterval!=15 || s.WSSettings.Host!="example.com" || len(s.SocketSettings.TrustedXForwardedFor)!=1{t.Fatal("bad transport config")}
+              if e:=vdtV88Transport(&conf.StreamConfig{},"tcp");e!=nil{t.Fatal(e)}
+              t.Setenv("VDT_V88_WS_HEARTBEAT","1")
+              if e:=vdtV88Transport(s,"websocket");e==nil{t.Fatal("invalid heartbeat accepted")}
+              t.Setenv("VDT_V88_WS_HEARTBEAT","0"); t.Setenv("VDT_V88_TCP_KEEPALIVE","0")
+              s=&conf.StreamConfig{WSSettings:&conf.WebSocketConfig{}}
+              if e:=vdtV88Transport(s,"websocket");e!=nil || s.WSSettings.HeartbeatPeriod!=0 || s.SocketSettings!=nil{t.Fatal("default behavior changed")}
+          }
+          ''')
+          # Adapt only the bounded TCP sniffing loop from the pinned official dispatcher.
+          # Leave all V8.7 activity/accounting/admission hooks and dispatch paths untouched.
+          custom=Path('app/mydispatcher/default.go')
+          official=Path('../core/app/dispatcher/default.go')
+          ref=official.read_text()
+          def extract(s,start,end):
+              a=s.index(start);b=s.index(end,a)
+              return s[a:b]
+          cache=extract(ref,'func (r *cachedReader) Cache(', 'func (r *cachedReader) readInternal(').replace(' Cache(', ' CacheV88(',1)
+          sniff=extract(ref,'func sniffer(', 'func (d *DefaultDispatcher) routedDispatch(').replace('func sniffer(', 'func vdtV88TCP(',1).replace('cReader.Cache(', 'cReader.CacheV88(',1)
+          # Preserve a returned partial buffer even if the read also returns an error.
+          cache=cache.replace('\tif err != nil {\n\t\treturn err\n\t}\n','',1).replace('\treturn nil\n}', '\treturn err\n}',1)
+          # Bound the number of partial reads as well as the wall-clock budget.
+          sniff=sniff.replace('totalAttempt := 0','totalAttempt := 0\n\t\treads := 0',1).replace('cachingStartingTimeStamp := time.Now()','reads++\n\t\t\t\tif reads > 16 || cacheDeadline <= 0 { return nil, errSniffingTimeout }\n\t\t\t\tcachingStartingTimeStamp := time.Now()',1)
+          s=custom.read_text()
+          marker='func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {'
+          assert s.count(marker)==1
+          s=s.replace(marker,marker+'''
+              if network==net.Network_UDP && vdtV88UDPFast {return NewSniffer(ctx).SniffMetadata(ctx)}
+              if network==net.Network_TCP && vdtV88TCPSniff {return vdtV88TCP(ctx,cReader,metadataOnly,network)}
+          ''',1)
+          custom.write_text(s)
+          Path('app/mydispatcher/vdt_v88.go').write_text('''package mydispatcher
+          import (
+              "context"
+              "os"
+              "time"
+              "github.com/xtls/xray-core/common"
+              "github.com/xtls/xray-core/common/buf"
+              "github.com/xtls/xray-core/common/net"
+              "github.com/xtls/xray-core/common/protocol"
+          )
+          var vdtV88UDPFast=os.Getenv("VDT_V88_UDP_FAST")=="1"
+          var vdtV88TCPSniff=os.Getenv("VDT_V88_TCP_SNIFF")=="1"
+          '''+cache+sniff)
+          p='app/mydispatcher/sniffer.go'
+          change(p, '"github.com/xtls/xray-core/common/protocol/http"', '"github.com/xtls/xray-core/common/protocol/http"\n"github.com/xtls/xray-core/common/protocol"')
+          change(p, '\t\tresult, err := s(c, payload)\n', '\t\tresult, err := s(c, payload)\n\t\tif vdtV88TCPSniff && network==net.Network_TCP && err==protocol.ErrProtoNeedMoreData {s := []protocolSnifferWithMetadata{si}; return vdtV88NeedMore(s, err)}\n')
+          # The receiver is shadowed by the original loop's variable named s. Rename that variable.
+          p=Path(p);s=p.read_text()
+          s=s.replace('s := si.protocolSniffer\n\t\tif si.metadataSniffer', 'sniffProtocol := si.protocolSniffer\n\t\tif si.metadataSniffer',1)
+          s=s.replace('result, err := s(c, payload)', 'result, err := sniffProtocol(c, payload)',1)
+          s=s.replace('s := []protocolSnifferWithMetadata{si}; return vdtV88NeedMore(s, err)', 's.sniffer=[]protocolSnifferWithMetadata{si}; return nil,err',1)
+          assert 'vdtV88NeedMore' not in s
+          p.write_text(s)
+          # Keep metadata-based routing for opt-in UDP fast path in both dispatchers.
+          change(str(official),marker,marker+'\n\tif network==net.Network_UDP && vdtV88UDPFast {return NewSniffer(ctx).SniffMetadata(ctx)}')
+          Path('../core/app/dispatcher/vdt_v88_transport.go').write_text('package dispatcher\nimport "os"\nvar vdtV88UDPFast=os.Getenv("VDT_V88_UDP_FAST")=="1"\n')
+          # QUIC parser only: prevent malformed-input panic from taking down the entire process.
+          # V8.7's custom dispatcher still omits the QUIC parser entirely.
+          p='../core/app/dispatcher/sniffer.go'
+          change(p,'return quic.SniffQUIC(b)', 'return vdtV88GuardQUIC(func()(SniffResult,error){return quic.SniffQUIC(b)})')
+          Path('../core/app/dispatcher/vdt_v88_quic.go').write_text('''package dispatcher
+          func vdtV88GuardQUIC(parse func()(SniffResult,error))(result SniffResult,err error){
+              defer func(){if recover()!=nil {result=nil;err=errUnknownContent}}()
+              return parse()
+          }
+          ''')
+          Path('../core/app/dispatcher/vdt_v88_quic_test.go').write_text('''package dispatcher
+          import "testing"
+          func TestVDTV88QUICGuard(t *testing.T){
+              r,e:=vdtV88GuardQUIC(func()(SniffResult,error){panic("synthetic parser panic")})
+              if r!=nil || e!=errUnknownContent {t.Fatal("panic escaped")}
+              r,e=vdtV88GuardQUIC(func()(SniffResult,error){return nil,errSniffingTimeout})
+              if r!=nil || e!=errSniffingTimeout {t.Fatal("normal result changed")}
+          }
+          ''')
+          # Do not exclude missing/deleted peers automatically. Diagnose without changing enforcement.
+          p='common/limiter/vdt_full.go'
+          change(p,'lastLog:=time.Time{};lastStatus:=""','lastLog:=time.Time{};lastStatus:="";lastLocalDiag:=time.Time{}')
+          change(p,'if !valid{return fmt.Errorf("local-incomplete")}','''if !valid{
+              if time.Since(lastLocalDiag)>=60*time.Second{
+                host,_:=os.Hostname()
+                log.Printf("VDT V88 LOCAL-INCOMPLETE host=%q session=%s users=%d panel_bytes=%d activity_bytes=%d",host,id,len(users),len(panel),len(body))
+                lastLocalDiag=time.Now()
+              }
+              return fmt.Errorf("local-incomplete")
+            }''')
+          PY
+          gofmt -w service/controller/inboundbuilder.go service/controller/vdt_v88*.go app/mydispatcher/default.go app/mydispatcher/sniffer.go app/mydispatcher/vdt_v88.go ../core/app/dispatcher/default.go ../core/app/dispatcher/sniffer.go ../core/app/dispatcher/vdt_v88*.go common/limiter/vdt_full.go
+          go test ./service/controller -run '^TestVDTV88' -count=1
+          go test ./app/mydispatcher -count=1
+          go test github.com/xtls/xray-core/app/dispatcher -run '^Test(VDTV88|VDTOfficialActivity|StatsWriter)' -count=1
       - name: Test atomic global policy on real Redis
         shell: bash
         working-directory: xrayr
@@ -627,17 +773,17 @@ jobs:
           go version -m XrayR-linux-amd64 | tee build-info.txt
           grep -Fq 'github.com/xtls/xray-core' build-info.txt
           sha256sum XrayR-linux-amd64 > SHA256SUMS
-          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8.7-source-policy' > manifest.txt
+          printf '%s\n' 'base_commit=bf3fcc7a96ab59c850bdf4efacc999c4c3ab713a' 'core_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9' 'core_release=26.11.9' 'patch=v8.8-transport-test1' > manifest.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: XrayR-v87-full-linux-amd64
+          name: XrayR-v88-transport-test-linux-amd64
           path: dist/
-      - name: Publish verified experimental V8.7 release
+      - name: Publish verified experimental V8.8 release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="xrayr-v8.7-full-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --title "$tag" --notes "Dynamic membership, signed hub control, default monitor, bounded short-lived enforcement. Experimental rollout; no web or Journal changes."
+          tag="xrayr-v8.8-transport-26.11.9-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --latest=false --title "$tag" --notes "V8.8 transport test1, pinned V8.7 core and Redis protocol. Opt-in WS heartbeat/TCP keepalive/TCP sniff v2/UDP metadata-only. Canary only. No web or Redis schema changes."
